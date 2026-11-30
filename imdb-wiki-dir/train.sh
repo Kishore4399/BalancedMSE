@@ -13,12 +13,12 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_*' 'imdb_wiki_resnet50_sqrt_inv_lds_*'
+#   bash train.sh '/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint/imdb_wiki_resnet50_adam_l1_0.001_256_*' 'imdb_wiki_resnet50_sqrt_inv_lds_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"
+CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint/imdb_wiki_resnet50_adam_l1_0.001_256_*}"
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"
 MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
