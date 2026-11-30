@@ -56,7 +56,17 @@ parser.add_argument('--reweight', type=str, default='none', choices=['none', 'sq
                     help='cost-sensitive reweighting scheme')
 # two-stage training: RRT
 parser.add_argument('--retrain_fc', action='store_true', default=False,
-                    help='whether to retrain last regression layer (regressor)')
+                    help='whether to retrain last regression layer (regressor); same as --retrain fc')
+# DFR-style retraining
+parser.add_argument('--retrain', type=str, default='none', choices=['none', 'fc', 'bnfc', 'all'],
+                    help='which params to retrain from --pretrained: fc only (BN stats frozen) / BN affine+stats + fc / all')
+parser.add_argument('--retrain_split', type=str, default='train', choices=['train', 'val', 'calib'],
+                    help='which split of the csv to retrain on')
+parser.add_argument('--balance', type=str, default='none', choices=['none', 'sampler', 'subset'],
+                    help='label-balanced retraining: sampler = balanced minibatches (inverse age frequency, '
+                         'with replacement); subset = DFR-style downsampling to at most --subset_per_bin per age')
+parser.add_argument('--subset_per_bin', type=int, default=None, help='max samples per age for --balance subset')
+parser.add_argument('--seed', type=int, default=0, help='seed for --balance subset')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='imdb_wiki', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -86,6 +96,13 @@ parser.set_defaults(augment=True)
 args, unknown = parser.parse_known_args()
 
 args.start_epoch, args.best_loss = 0, 1e5
+if args.retrain_fc and args.retrain == 'none':
+    args.retrain = 'fc'
+assert args.retrain == 'none' or args.pretrained, '--retrain requires --pretrained'
+assert args.balance != 'subset' or args.subset_per_bin, '--balance subset requires --subset_per_bin'
+# experiment folder goes next to the pretrained ckpt unless --store_root is given explicitly
+if args.retrain != 'none' and args.store_root == 'checkpoint':
+    args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
 
 if len(args.store_name):
     args.store_name = f'_{args.store_name}'
@@ -100,8 +117,10 @@ if args.fds:
     if args.fds_kernel in ['gaussian', 'laplace']:
         args.store_name += f'_{args.fds_sigma}'
     args.store_name += f'_{args.start_update}_{args.start_smooth}_{args.fds_mmt}'
-if args.retrain_fc:
-    args.store_name += f'_retrain_fc'
+if args.retrain != 'none':
+    args.store_name += f'_retrain_{args.retrain}_{args.retrain_split}_bal-{args.balance}'
+    if args.balance == 'subset':
+        args.store_name += f'{args.subset_per_bin}_seed{args.seed}'
 if args.bmse:
     args.store_name += f'_{args.imp}_{args.init_noise_sigma}_{args.sigma_lr}'
     if args.imp == 'gai':
@@ -136,20 +155,39 @@ def main():
     print(f"File (.csv): {args.dataset}.csv")
     df = pd.read_csv(os.path.join(args.data_dir, f"{args.dataset}.csv"))
     df_train, df_val, df_test = df[df['split'] == 'train'], df[df['split'] == 'val'], df[df['split'] == 'test']
-    train_labels = df_train['age']
+    train_labels = df_train['age']  # many/medium/few-shot groups are always defined by the original train split
+    df_calib = df[df['split'] == 'calib']
+    df_retrain = df[df['split'] == args.retrain_split]
+    assert len(df_retrain), f"split '{args.retrain_split}' not found in {args.dataset}.csv"
+    if args.balance == 'subset':  # DFR-style: downsample each age to at most subset_per_bin samples
+        df_retrain = df_retrain.sample(frac=1, random_state=args.seed)
+        df_retrain = df_retrain[df_retrain.groupby(df_retrain['age'].astype(int)).cumcount() < args.subset_per_bin]
+    print(f"Retrain split: {args.retrain_split} ({len(df_retrain)} samples), balance: {args.balance}")
 
-    train_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='train',
+    # split='train' only selects the (unchanged) training augmentation
+    train_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size, split='train',
                              reweight=args.reweight, lds=args.lds, lds_kernel=args.lds_kernel, lds_ks=args.lds_ks,
                              lds_sigma=args.lds_sigma)
     val_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_val, img_size=args.img_size, split='val')
     test_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_test, img_size=args.img_size, split='test')
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
+    sampler = None
+    if args.balance == 'sampler':  # balanced minibatches: each age equally likely
+        ages = df_retrain['age'].astype(int).values
+        counts = pd.Series(ages).value_counts()
+        sampler = torch.utils.data.WeightedRandomSampler(
+            torch.as_tensor(1. / counts[ages].values, dtype=torch.double), num_samples=len(ages), replacement=True)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=sampler is None, sampler=sampler,
                               num_workers=args.workers, pin_memory=True, drop_last=False)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
                             num_workers=args.workers, pin_memory=True, drop_last=False)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.workers, pin_memory=True, drop_last=False)
+    dump_loaders = {'val': val_loader, 'test': test_loader}  # for {split}_before.csv / {split}_after.csv
+    if len(df_calib):
+        dump_loaders['calib'] = DataLoader(
+            IMDBWIKI(data_dir=args.data_dir, df=df_calib, img_size=args.img_size, split='calib'),
+            batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, drop_last=False)
     print(f"Training data size: {len(train_dataset)}")
     print(f"Validation data size: {len(val_dataset)}")
     print(f"Test data size: {len(test_dataset)}")
@@ -170,37 +208,34 @@ def main():
         validate(test_loader, model, train_labels=train_labels, prefix='Test')
         return
 
-    if args.retrain_fc:
-        assert args.reweight != 'none' and args.pretrained or args.bmse
-        print('===> Retrain last regression layer only!')
-        for name, param in model.named_parameters():
-            if 'fc' not in name and 'linear' not in name:
-                param.requires_grad = False
+    if args.retrain in ('fc', 'bnfc'):
+        print(f'===> Retrain [{args.retrain}] only!')
+        for name, param in model.module.named_parameters():
+            param.requires_grad = name.startswith('linear.')
+        if args.retrain == 'bnfc':
+            for m in model.module.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    for param in m.parameters():
+                        param.requires_grad = True
 
-    # Loss and optimizer
-    if not args.retrain_fc:
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr) if args.optimizer == 'adam' else \
-            torch.optim.SGD(model.parameters(), lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
-    else:
-        # optimize only the last linear layer
-        parameters = list(filter(lambda p: p.requires_grad, model.parameters()))
-        names = list(filter(lambda k: k is not None,
-                            [k if v.requires_grad else None for k, v in model.module.named_parameters()]))
-        assert 1 <= len(parameters) <= 2  # fc.weight, fc.bias
-        print(f'===> Only optimize parameters: {names}')
-        optimizer = torch.optim.Adam(parameters, lr=args.lr) if args.optimizer == 'adam' else \
-            torch.optim.SGD(parameters, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
+    # Loss and optimizer (only parameters with requires_grad; identical to before when nothing is frozen)
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    print(f'===> Optimize {len(parameters)} parameter tensors '
+          f'({sum(p.numel() for p in parameters)} / {sum(p.numel() for p in model.parameters())} params)')
+    optimizer = torch.optim.Adam(parameters, lr=args.lr) if args.optimizer == 'adam' else \
+        torch.optim.SGD(parameters, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
 
     if args.pretrained:
         checkpoint = torch.load(args.pretrained, map_location="cpu")
-        from collections import OrderedDict
-        new_state_dict = OrderedDict()
-        for k, v in checkpoint['state_dict'].items():
-            if 'linear' not in k and 'fc' not in k:
-                new_state_dict[k] = v
-        model.load_state_dict(new_state_dict, strict=False)
-        print(f'===> Pretrained weights found in total: [{len(list(new_state_dict.keys()))}]')
+        missing, _ = model.load_state_dict(checkpoint['state_dict'], strict=False)
+        missing = [k for k in missing if 'FDS' not in k]
+        assert not missing, f'Pretrained ckpt is missing weights: {missing[:5]} ...'
         print(f'===> Pre-trained model loaded: {args.pretrained}')
+        if args.retrain != 'none':
+            for split, loader in dump_loaders.items():
+                dump_predictions(loader, model, f'{split}_before.csv')
+        # as before: the regressor is not taken from the pretrained ckpt but re-initialized
+        model.module.linear.reset_parameters()
 
     if args.resume:
         if os.path.isfile(args.resume):
@@ -243,6 +278,8 @@ def main():
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
         is_best = loss_metric < args.best_loss
+        if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
+            is_best = True
         args.best_loss = min(loss_metric, args.best_loss)
         print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
         save_checkpoint(args, {
@@ -270,6 +307,21 @@ def main():
                                                                                train_labels=train_labels, prefix='Test')
     print(
         f"Test loss: bMSE [{mean_MSE:.4f}], bMAE [{mean_L1:.4f}], MSE [{test_loss_mse:.4f}], L1 [{test_loss_l1:.4f}], G-Mean [{test_loss_gmean:.4f}]\nDone")
+    if args.retrain != 'none':
+        for split, loader in dump_loaders.items():
+            dump_predictions(loader, model, f'{split}_after.csv')
+
+
+def dump_predictions(loader, model, filename):
+    model.eval()
+    preds, labels = [], []
+    with torch.no_grad():
+        for inputs, targets, _ in loader:
+            preds.append(model(inputs.cuda(non_blocking=True)).cpu().numpy().reshape(-1))
+            labels.append(targets.numpy().reshape(-1))
+    path = os.path.join(args.store_root, args.store_name, filename)
+    pd.DataFrame({'y_pred': np.concatenate(preds), 'y_true': np.concatenate(labels)}).to_csv(path, index=False)
+    print(f'===> Saved predictions: {path}')
 
 
 def train(train_loader, model, optimizer, epoch, criterion):
@@ -295,6 +347,10 @@ def train(train_loader, model, optimizer, epoch, criterion):
         )
 
     model.train()
+    if args.retrain == 'fc':  # frozen features: keep BN running stats fixed too (DFR uses fixed embeddings)
+        for m in model.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
     end = time.time()
     for idx, (inputs, targets, weights) in enumerate(train_loader):
         data_time.update(time.time() - end)
