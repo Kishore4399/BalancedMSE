@@ -7,72 +7,67 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=100G
-#SBATCH --output=./log/output/%x_%j.log
-#SBATCH --error=./log/error/%x_%j.log
+#SBATCH --output=./log/output/%x_%A_%a.log
+#SBATCH --error=./log/error/%x_%A_%a.log
 
-# Retrain every pretrained RankSim checkpoint (all methods x all seeds) with fc-only and BN+fc.
-# A RankSim run folder is "<method config>_<YYYY-MM-DD-HH:MM:SS.ffffff>": the timestamp is the seed/run,
-# everything before it identifies the method. Results go into each run folder (next to ckpt.best.pth.tar).
+# Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
-#   sbatch train.sh            # run everything
-#   DRY_RUN=1 bash train.sh    # only list what would run
+# Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
+#   bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_*' 'imdb_wiki_resnet50_sqrt_inv_lds_*'
+#   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
+#   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
+# Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"
-MODES="fc bnfc"              # fc = last layer only, bnfc = BN + last layer
-RETRAIN_SPLIT="train"        # train / val / calib
-BALANCE="none"               # none / sampler / subset (subset also needs --subset_per_bin)
-N_SEEDS=5
+MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
+RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
+BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
-cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"   # sbatch runs a spooled copy, so use the submit dir
-
-# group run folders by method (timestamp stripped); skip RankSim's own retrain_fc runs
-declare -A RUNS
-for ckpt in "$CKPT_ROOT"/*/ckpt.best.pth.tar; do
-    run=$(basename "$(dirname "$ckpt")")
-    [[ $run == *retrain* ]] && continue
-    method=$(echo "$run" | sed -E 's/_[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9:.]+$//')
-    RUNS[$method]+="$ckpt"$'\n'
-done
-
-echo "Found methods:"
-for method in "${!RUNS[@]}"; do
-    n=$(printf '%s' "${RUNS[$method]}" | grep -c .)
-    echo "  [$n seeds] $method"
-    [[ $n -ne $N_SEEDS ]] && echo "    WARNING: expected $N_SEEDS seeds, found $n (all $n will be run)"
-done
-
-failed=()
-for method in "${!RUNS[@]}"; do
-    while IFS= read -r ckpt; do
-        [[ -z $ckpt ]] && continue
-        for mode in $MODES; do
-            echo "=== $mode | $(basename "$(dirname "$ckpt")")"
-            [[ -n $DRY_RUN ]] && continue
-            python train.py \
-                --dataset imdb_wiki \
-                --data_dir "$DATA_DIR" \
-                --pretrained "$ckpt" \
-                --retrain "$mode" \
-                --retrain_split "$RETRAIN_SPLIT" \
-                --balance "$BALANCE" \
-                --bmse \
-                --imp bmc \
-                --init_noise_sigma 10.0 \
-                --sigma_lr 0.01 \
-                --optimizer adam \
-                --lr 0.0001 \
-                --epoch 10 \
-                --batch_size 256 \
-                --balanced_metric \
-                --workers 8 \
-                --store_name bmc_rrt \
-                || failed+=("$mode | $ckpt")
+# ---------- submit mode: find runs, write task list, submit an array job ----------
+if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
+    (( $# )) || { echo "usage: bash train.sh '<run folder glob>' [...]"; exit 1; }
+    SCRIPT="$(realpath "$0")"
+    cd "$(dirname "$SCRIPT")" || exit 1
+    shopt -s nullglob
+    mkdir -p log/output log/error log/tasks
+    TASK_LIST="$PWD/log/tasks/tasks_$(date +%Y%m%d-%H%M%S).txt"
+    : > "$TASK_LIST"
+    for tpl in "$@"; do
+        n=0
+        for ckpt in "$CKPT_ROOT"/$tpl/ckpt.best.pth.tar; do
+            for mode in $MODES; do echo "$mode $ckpt" >> "$TASK_LIST"; done
+            n=$((n + 1))
         done
-    done <<< "${RUNS[$method]}"
-done
-
-if (( ${#failed[@]} )); then
-    echo "FAILED runs:"; printf '  %s\n' "${failed[@]}"; exit 1
+        echo "[$n runs] $tpl"
+    done
+    N=$(wc -l < "$TASK_LIST")
+    (( N )) || { echo "No checkpoints matched under $CKPT_ROOT"; exit 1; }
+    echo "$N tasks (modes: $MODES), list: $TASK_LIST"
+    awk '{n=split($2,p,"/"); printf "  %3d  %-5s %s\n", NR-1, $1, p[n-1]}' "$TASK_LIST"
+    [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
+    sbatch --array=0-$((N - 1))${MAX_PARALLEL:+%$MAX_PARALLEL} --export=ALL,TASK_LIST="$TASK_LIST" "$SCRIPT"
+    exit $?
 fi
-echo "All runs finished."
+
+# ---------- task mode: one (mode, checkpoint) per array task ----------
+read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
+python train.py \
+    --dataset imdb_wiki \
+    --data_dir "$DATA_DIR" \
+    --pretrained "$ckpt" \
+    --retrain "$mode" \
+    --retrain_split "$RETRAIN_SPLIT" \
+    --balance "$BALANCE" \
+    --bmse \
+    --imp bmc \
+    --init_noise_sigma 10.0 \
+    --sigma_lr 0.01 \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 10 \
+    --batch_size 256 \
+    --balanced_metric \
+    --workers 8 \
+    --store_name bmc_rrt
