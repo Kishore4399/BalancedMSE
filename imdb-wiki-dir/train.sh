@@ -13,12 +13,13 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train.sh '/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint/imdb_wiki_resnet50_adam_l1_0.001_256_*' 'imdb_wiki_resnet50_sqrt_inv_lds_*'
+#   bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*' 'imdb_wiki_resnet50_sqrt_inv_lds_*'
+# A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint/imdb_wiki_resnet50_adam_l1_0.001_256_*}"
+CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"
 MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
@@ -35,14 +36,15 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     : > "$TASK_LIST"
     for tpl in "$@"; do
         n=0
-        for ckpt in "$CKPT_ROOT"/$tpl/ckpt.best.pth.tar; do
+        [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
+        for ckpt in $pattern/ckpt.best.pth.tar; do
             for mode in $MODES; do echo "$mode $ckpt" >> "$TASK_LIST"; done
             n=$((n + 1))
         done
         echo "[$n runs] $tpl"
     done
     N=$(wc -l < "$TASK_LIST")
-    (( N )) || { echo "No checkpoints matched under $CKPT_ROOT"; exit 1; }
+    (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
     echo "$N tasks (modes: $MODES), list: $TASK_LIST"
     awk '{n=split($2,p,"/"); printf "  %3d  %-5s %s\n", NR-1, $1, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }

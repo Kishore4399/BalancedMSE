@@ -130,3 +130,5 @@ dmypy.json
 .pyre/
 
 *.DS_Store
+# Slurm logs / task lists from train.sh
+imdb-wiki-dir/log/
