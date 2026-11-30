@@ -59,7 +59,8 @@ parser.add_argument('--retrain_fc', action='store_true', default=False,
                     help='whether to retrain last regression layer (regressor); same as --retrain fc')
 # DFR-style retraining
 parser.add_argument('--retrain', type=str, default='none', choices=['none', 'fc', 'bnfc', 'all'],
-                    help='which params to retrain from --pretrained: fc only (BN stats frozen) / BN affine+stats + fc / all')
+                    help='which params get gradients when retraining from --pretrained: fc / BN affine + fc / all '
+                         '(model.train() in all modes, so BN running stats update as in the original RRT)')
 parser.add_argument('--retrain_split', type=str, default='train', choices=['train', 'val', 'calib'],
                     help='which split of the csv to retrain on')
 parser.add_argument('--balance', type=str, default='none', choices=['none', 'sampler', 'subset'],
@@ -347,10 +348,6 @@ def train(train_loader, model, optimizer, epoch, criterion):
         )
 
     model.train()
-    if args.retrain == 'fc':  # frozen features: keep BN running stats fixed too (DFR uses fixed embeddings)
-        for m in model.modules():
-            if isinstance(m, nn.BatchNorm2d):
-                m.eval()
     end = time.time()
     for idx, (inputs, targets, weights) in enumerate(train_loader):
         data_time.update(time.time() - end)
