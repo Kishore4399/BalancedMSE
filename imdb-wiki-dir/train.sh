@@ -1,0 +1,15 @@
+python train.py \
+    --dataset imdb_wiki \
+    --data_dir "/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data" \
+    --bmse \
+    --imp bmc \
+    --retrain_fc \
+    --pretrained "/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint/imdb_wiki_resnet50_adam_l1_0.001_256_2026-11-22-01:29:55.839335/ckpt.best.pth.tar" \
+    --init_noise_sigma 10.0 \
+    --sigma_lr 0.01 \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 10 \
+    --batch_size 256 \
+    --balanced_metric \
+    --store_name bmc_rrt
