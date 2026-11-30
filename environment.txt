@@ -5,17 +5,18 @@
 # Recommended install:
 #   conda create -n bmse python=3.9 -y
 #   conda activate bmse
-#   pip install torch==1.13.1 torchvision==0.14.1 --extra-index-url https://download.pytorch.org/whl/cu117
+#   pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cu118
 #   pip install -r environment.txt
 #
 # Notes:
-#   - CPU-only machine: replace cu117 above with cpu. Note that the imdb-wiki-dir / nyud2-dir training code calls .cuda() directly and requires a GPU;
+#   - cu118 is required for H100 / sm_90 GPUs (torch 1.13 cu117 only supports up to sm_86).
+#   - CPU-only machine: replace cu118 above with cpu. Note that the imdb-wiki-dir / nyud2-dir training code calls .cuda() directly and requires a GPU;
 #     synthetic_benchmark and tutorial can run on CPU.
 #   - Do not use torch >= 2.6: torch.load defaults to weights_only=True, so resuming or loading checkpoints that contain numpy values will fail.
 
 # --- deep learning ---
-torch==1.13.1
-torchvision==0.14.1
+torch==2.0.1
+torchvision==0.15.2
 
 # --- scientific stack ---
 numpy==1.23.5          # must be <1.24: code uses np.bool
