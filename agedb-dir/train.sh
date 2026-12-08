@@ -13,7 +13,7 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*' 'agedb_resnet50_lds_*'
+#   bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*' 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*'
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
@@ -21,8 +21,8 @@
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
-MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
-RETRAIN_SPLIT="${RETRAIN_SPLIT:-val}"    # train / val / calib
+MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
+RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
@@ -73,3 +73,54 @@ python train.py \
     --balanced_metric \
     --workers 8 \
     --store_name bmc_rrt
+
+# when sampler is None, use reweight only
+# python train.py \
+#     --dataset agedb \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     --lds \
+#     --lds_ks 5 \
+#     --lds_sigma 2\
+#     --reweight "sqrt_inv" \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 90 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt
+
+python train.py \
+    --dataset agedb \
+    --data_dir "$DATA_DIR" \
+    --pretrained "$ckpt" \
+    --retrain "$mode" \
+    --retrain_split "$RETRAIN_SPLIT" \
+    --balance "$BALANCE" \
+    --reweight "sqrt_inv" \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 90 \
+    --batch_size 256 \
+    --balanced_metric \
+    --workers 8 \
+    --store_name sqrtInv_rrt
+
+# python train.py \
+#     --dataset agedb \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 90 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt
