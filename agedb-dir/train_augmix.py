@@ -91,7 +91,7 @@ parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_S
 parser.add_argument('--aug_width', type=int, default=1, help='AugMix: number of chains')
 parser.add_argument('--aug_depth', type=int, default=3, help='AugMix: operations per chain')
 parser.add_argument('--aug_alpha', type=float, default=2., help='AugMix: Dirichlet / Beta parameter')
-parser.add_argument('--aug_severity', type=int, default=3, help='AugMix: operation severity')
+parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operation severity')
 # relational loss
 parser.add_argument('--lambda_rel', type=float, default=1., help='weight of the relational loss (0: reg loss only)')
 parser.add_argument('--rel_tau', type=float, default=0.1,

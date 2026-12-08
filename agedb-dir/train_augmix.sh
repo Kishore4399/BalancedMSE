@@ -24,7 +24,7 @@
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
-MODES="${MODES:-bnfc all}"                 # bnfc = BN + last layer, all = every parameter (fc: features fixed, L_rel has no effect)
+MODES="${MODES:-fc}"                 # bnfc = BN + last layer, all = every parameter (fc: features fixed, L_rel has no effect)
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 LAMBDA_REL="${LAMBDA_REL:-1.0}"            # weight of the relational loss
 REL_TAU="${REL_TAU:-0.1}"                  # relational loss temperature
@@ -70,6 +70,7 @@ python train_augmix.py \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     --loss l1 \
+    --balanced_metric \
     --reweight sqrt_inv \
     --lambda_rel "$LAMBDA_REL" \
     --rel_tau "$REL_TAU" \
@@ -77,7 +78,26 @@ python train_augmix.py \
     --lr 0.0001 \
     --epoch "$EPOCH" \
     --batch_size 256 \
-    --balanced_metric \
     --workers 8 \
     --store_name augmix_rrt \
     $EXTRA
+
+
+python train_augmix.py \
+    --dataset agedb \
+    --data_dir "/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main" \
+    --pretrained "/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint/agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026-11-18-18:38:06.445096/ckpt.best.pth.tar" \
+    --retrain "fc" \
+    --retrain_split "train" \
+    --balance "none" \
+    --loss l1 \
+    --balanced_metric \
+    --reweight sqrt_inv \
+    --lambda_rel 100.0 \
+    --rel_tau 2.0 \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 30 \
+    --batch_size 256 \
+    --workers 8 \
+    --store_name augmix_rrt
