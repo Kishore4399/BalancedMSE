@@ -30,6 +30,7 @@ from loss import *
 from datasets import AgeDB
 from utils import *
 from balanaced_mse import *
+from plot_bias import plot_bias
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
 from PIL import Image
 import torchvision.transforms as transforms
@@ -404,6 +405,10 @@ def main():
     if args.retrain != 'none':
         for split, loader in dump_loaders.items():
             dump_predictions(loader, model, f'{split}_after.csv')
+        try:   # error per age before / after, val + test pooled (plot_bias.py)
+            print(f"===> Saved {plot_bias(os.path.join(args.store_root, args.store_name), train_labels)}")
+        except Exception as e:
+            print(f"===> plot_bias failed: {e}")
 
 
 def dump_predictions(loader, model, filename):
