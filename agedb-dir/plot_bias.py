@@ -5,8 +5,10 @@ train labels of <data_dir>/<dataset>.csv (shot groups: many > 100, few < 20 trai
 Writes <run folder>/bias.png:
 
     left    mean |p - y| per age (after: dots coloured by shot group + 5-age running mean; before: grey running mean)
-    middle  mean signed error p - y per age (> 0: predicted too old). Regression to the mean shows up as p - y > 0
-            at young ages and < 0 at old ages; a flat line at 0 means the bias is gone.
+    middle  feature space, independent of the regression head: mean signed error of the feature-space age
+            (the nearest train-age centroid of the features, {split}_feat_{stage}.csv from train_augmix.py) per age.
+            Regression to the mean shows up as > 0 at young ages and < 0 at old ages; flat at 0: no bias.
+            Without the _feat files: mean signed error p - y of the predictions.
     right   MAE per shot group, before (hatched) vs after (solid), 95% bootstrap CI over images
 
 Usage (also for runs of train.py):
@@ -41,14 +43,15 @@ def bootstrap_ci(v, n_boot=1000, seed=0):
     return np.percentile(means, 2.5), np.percentile(means, 97.5)
 
 
-def load(run_dir, stage):
-    parts = [pd.read_csv(os.path.join(run_dir, f'{s}_{stage}.csv')) for s in ('val', 'test')
-             if os.path.isfile(os.path.join(run_dir, f'{s}_{stage}.csv'))]
+def load(run_dir, stage, kind=''):
+    """val + test pooled; kind '' -> {split}_{stage}.csv (y_pred), '_feat' -> {split}_feat_{stage}.csv (y_feat)."""
+    files = [os.path.join(run_dir, f'{s}{kind}_{stage}.csv') for s in ('val', 'test')]
+    parts = [pd.read_csv(f) for f in files if os.path.isfile(f)]
     if not parts:
         return None
     df = pd.concat(parts, ignore_index=True)
     df['age'] = df['y_true'].round().astype(int)
-    df['err'] = df['y_pred'] - df['y_true']
+    df['err'] = df['y_feat' if kind else 'y_pred'] - df['y_true']
     return df
 
 
@@ -65,13 +68,17 @@ def plot_bias(run_dir, train_labels, out=None, title=None):
         g = df.groupby('age')
         return pd.DataFrame({'abs': g['err'].apply(lambda e: e.abs().mean()), 'signed': g['err'].mean()})
 
-    pa = per_age(after)
-    pb = per_age(before) if before is not None else None
-    shot_age = shot_of(pa.index.values, train_labels)
+    fa, fb = load(run_dir, 'after', '_feat'), load(run_dir, 'before', '_feat')
+    panels = [(per_age(after), per_age(before) if before is not None else None, 'abs', 'mean |p - y| (years)')]
+    if fa is not None:
+        panels.append((per_age(fa), per_age(fb) if fb is not None else None, 'signed',
+                       'feature-space age - y (nearest train-age centroid, years)'))
+    else:
+        panels.append((panels[0][0], panels[0][1], 'signed', 'mean p - y (years, > 0: too old)'))
 
     fig, axes = plt.subplots(1, 3, figsize=(20, 5.6), gridspec_kw={'width_ratios': [1.25, 1.25, 0.8]})
-    for ax, col, ylabel in ((axes[0], 'abs', 'mean |p - y| (years)'),
-                            (axes[1], 'signed', 'mean p - y (years, > 0: too old)')):
+    for ax, (pa, pb, col, ylabel) in zip(axes[:2], panels):
+        shot_age = shot_of(pa.index.values, train_labels)
         ax2 = ax.twinx()
         ax2.bar(counts.index, counts.values, width=1.0, color='#d9d7d2', zorder=0)
         ax2.set_yscale('log')

@@ -405,10 +405,46 @@ def main():
     if args.retrain != 'none':
         for split, loader in dump_loaders.items():
             dump_predictions(loader, model, f'{split}_after.csv')
+        try:   # feature-space age (nearest train-age centroid) before (= teacher) / after, for plot_bias.py
+            train_eval_loader = DataLoader(
+                AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
+                batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
+            eval_loaders = {'val': val_loader, 'test': test_loader}
+            dump_feature_ages(train_eval_loader, eval_loaders, teacher, 'before')
+            dump_feature_ages(train_eval_loader, eval_loaders, nn.DataParallel(WithFeatures(model.module)), 'after')
+        except Exception as e:
+            print(f"===> feature dump failed: {e}")
         try:   # error per age before / after, val + test pooled (plot_bias.py)
             print(f"===> Saved {plot_bias(os.path.join(args.store_root, args.store_name), train_labels)}")
         except Exception as e:
             print(f"===> plot_bias failed: {e}")
+
+
+@torch.no_grad()
+def extract_features(net, loader):
+    net.eval()
+    feats, labels = [], []
+    for inputs, targets, _ in loader:
+        feats.append(net(inputs.cuda(non_blocking=True))[1].float())
+        labels.append(targets.view(-1))
+    return torch.cat(feats), torch.cat(labels).cuda()
+
+
+@torch.no_grad()
+def dump_feature_ages(train_loader, eval_loaders, net, stage):
+    """Feature-space age of every val / test image, independent of the regression head: the age whose centroid of
+    the (clean, eval-transform) train features is nearest (Euclidean). Every train age has one centroid, so the
+    read-out itself is balanced; a model whose features of age y lie closest to the age-y centroid gets 0 error.
+    Saves {split}_feat_{stage}.csv (y_feat, y_true)."""
+    f_tr, y_tr = extract_features(net, train_loader)
+    ages = torch.unique(y_tr.round())
+    centroids = torch.stack([f_tr[y_tr.round() == a].mean(0) for a in ages])
+    for split, loader in eval_loaders.items():
+        f, y = extract_features(net, loader)
+        y_feat = ages[torch.cdist(f, centroids).argmin(1)]
+        path = os.path.join(args.store_root, args.store_name, f'{split}_feat_{stage}.csv')
+        pd.DataFrame({'y_feat': y_feat.cpu().numpy(), 'y_true': y.cpu().numpy()}).to_csv(path, index=False)
+        print(f'===> Saved feature-space ages: {path}')
 
 
 def dump_predictions(loader, model, filename):
