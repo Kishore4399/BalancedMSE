@@ -13,7 +13,7 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*' 'imdb_wiki_resnet50_lds_*'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=fc bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026-*' 'imdb_wiki_resnet50_lds_gau_5_2.0_fds_gau_5_2.0_0_1_0.9_adam_l1_0.001_256_2026*' 'imdb_wiki_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.001_256_2026*'
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
@@ -26,7 +26,7 @@
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"
-MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
+MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
@@ -66,6 +66,26 @@ fi
 # ---------- task mode: one (mode, checkpoint) per array task ----------
 read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
 echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
+# python train.py \
+#     --dataset imdb_wiki \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     --bmse \
+#     --imp bmc \
+#     --init_noise_sigma 10.0 \
+#     --sigma_lr 0.01 \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 10 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt
+
+
 python train.py \
     --dataset imdb_wiki \
     --data_dir "$DATA_DIR" \
@@ -73,10 +93,7 @@ python train.py \
     --retrain "$mode" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
-    --bmse \
-    --imp bmc \
-    --init_noise_sigma 10.0 \
-    --sigma_lr 0.01 \
+    --reweight 'sqrt_inv' \
     --optimizer adam \
     --lr 0.0001 \
     --epoch 10 \
