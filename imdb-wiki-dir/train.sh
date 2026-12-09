@@ -17,6 +17,11 @@
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
+#
+# Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=fc bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
+#   (keep it running after logout: prefix with nohup and append > log/train_local.log 2>&1 &)
+# Do not put such a command (bash train.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
@@ -48,6 +53,12 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     echo "$N tasks (modes: $MODES), list: $TASK_LIST"
     awk '{n=split($2,p,"/"); printf "  %3d  %-5s %s\n", NR-1, $1, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
+    if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
+        for ((i = 0; i < N; i++)); do
+            SLURM_ARRAY_TASK_ID=$i TASK_LIST="$TASK_LIST" bash "$SCRIPT" || echo "task $i failed"
+        done
+        exit 0
+    fi
     sbatch --array=0-$((N - 1))${MAX_PARALLEL:+%$MAX_PARALLEL} --export=ALL,TASK_LIST="$TASK_LIST" "$SCRIPT"
     exit $?
 fi
