@@ -36,7 +36,7 @@ from loss import *
 from datasets import AgeDB
 from utils import *
 from balanaced_mse import *
-from plot_bias import plot_bias
+from plot_bias import plot_bias, plot_augmix_check
 from fbmc_loss import FeatureBMCLoss
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
 from PIL import Image
@@ -218,6 +218,51 @@ class AgeDBAugMix(AgeDB):
         return torch.from_numpy(to_array(img)), torch.from_numpy(aug), label, weight
 
 
+class AgeDBAugMixEval(AgeDB):
+    """Val / test image -> (A(x), label, weight) with the eval geometry (Resize only) and one fixed AugMix view per
+    image (seeded by --seed and the index, identical in every run with the same AugMix setting)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.resize = transforms.Resize((self.img_size, self.img_size))
+        self.ops = OP_SETS[args.aug_ops]
+
+    def __getitem__(self, index):
+        index = index % len(self.df)
+        row = self.df.iloc[index]
+        rng = np.random.default_rng(args.seed * 1000003 + index)
+        img = self.resize(Image.open(os.path.join(self.data_dir, row['path'])).convert('RGB'))
+        aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
+        aug = ((aug - 0.5) / 0.5).transpose(2, 0, 1).copy()
+        label = np.asarray([row['age']]).astype('float32')
+        return torch.from_numpy(aug), label, np.asarray([np.float32(1.)])
+
+
+def augmix_setting():
+    return (f"AugMix setting: ops={args.aug_ops} ({', '.join(op.__name__ for op in OP_SETS[args.aug_ops])}), "
+            f"width={args.aug_width}, depth={args.aug_depth}, alpha={args.aug_alpha}, severity={args.aug_severity}")
+
+
+@torch.no_grad()
+def augmix_check(net, df_val, val_loader, train_labels):
+    """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on one fixed
+    AugMix view of each, saved as val_augmix_check.csv and val_augmix_check.png (y_pred vs y scatter, clean vs AugMix)."""
+    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_val, img_size=args.img_size, split='val'),
+                            batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
+    out = {}
+    for name, loader in (('clean', val_loader), ('augmix', aug_loader)):
+        preds, labels = [], []
+        for inputs, targets, _ in loader:
+            preds.append(net(inputs.cuda(non_blocking=True))[0].float().cpu().numpy().reshape(-1))
+            labels.append(np.asarray(targets).reshape(-1))
+        out[name], y = np.concatenate(preds), np.concatenate(labels)
+    run_dir = os.path.join(args.store_root, args.store_name)
+    df = pd.DataFrame({'y_true': y, 'y_pred_clean': out['clean'], 'y_pred_augmix': out['augmix']})
+    df.to_csv(os.path.join(run_dir, 'val_augmix_check.csv'), index=False)
+    path = plot_augmix_check(df, train_labels, os.path.join(run_dir, 'val_augmix_check.png'), augmix_setting())
+    print(f'===> Saved {path}')
+
+
 class WithFeatures(nn.Module):
     """ResNet forward that also returns the penultimate feature (resnet.py only returns it with FDS in training)."""
 
@@ -251,6 +296,9 @@ def main():
     if args.gpu is not None:
         print(f"Use GPU: {args.gpu} for training")
 
+    print(f'=====> {augmix_setting()}')
+    print(f'=====> rel_loss={args.rel_loss}, lambda_rel={args.lambda_rel}, rel_tau={args.rel_tau}'
+          + (' (relative)' if args.rel_tau_relative and args.rel_loss == 'fbmc' else ''))
     # Data
     print('=====> Preparing data...')
     print(f"File (.csv): {args.dataset}.csv")
@@ -342,6 +390,10 @@ def main():
         # as train.py: the regressor is not taken from the pretrained ckpt but re-initialized (unless --keep_head)
         if not args.keep_head:
             model.module.linear.reset_parameters()
+        try:   # pretrained model on clean vs AugMix-ed val images, before training
+            augmix_check(teacher, df_val, val_loader, train_labels)
+        except Exception as e:
+            print(f"===> augmix check failed: {e}")
 
     if args.resume:
         if os.path.isfile(args.resume):

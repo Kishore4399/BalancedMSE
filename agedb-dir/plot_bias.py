@@ -131,6 +131,53 @@ def plot_bias(run_dir, train_labels, out=None, title=None):
     return out
 
 
+def plot_augmix_check(df, train_labels, out, title=''):
+    """df: y_true, y_pred_clean, y_pred_augmix (pretrained model, val set). Left / middle: y_pred vs y scatter on the
+    clean / AugMix-ed images (shot colours, y = x, least-squares line); right: mean prediction per age, both."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    y = df['y_true'].values
+    shot = shot_of(np.round(y), train_labels)
+    lo, hi = y.min() - 5, y.max() + 5
+    fig, axes = plt.subplots(1, 3, figsize=(19, 6))
+    for ax, col, name in ((axes[0], 'y_pred_clean', 'clean val'), (axes[1], 'y_pred_augmix', 'AugMix val')):
+        p = df[col].values
+        for s in ('many', 'medium', 'few'):
+            m = shot == s
+            ax.scatter(y[m], p[m], s=6, alpha=0.5, color=COLORS[s], label=f'{s} (n={m.sum()})')
+        slope, icpt = np.polyfit(y, p, 1)
+        ax.plot([lo, hi], [lo, hi], 'k:', lw=1, label='y = x')
+        ax.plot([lo, hi], [slope * lo + icpt, slope * hi + icpt], 'k-', lw=1.2,
+                label=f'fit: slope {slope:.2f}, intercept {icpt:.1f}')
+        err = np.abs(p - y)
+        bmae = pd.Series(err).groupby(np.round(y)).mean().mean()
+        mae_s = '  '.join(f'{s} {err[shot == s].mean():.2f}' for s in ('many', 'medium', 'few'))
+        ax.set_title(f'{name}: MAE {err.mean():.2f}, bMAE {bmae:.2f}\n{mae_s}', fontsize=10)
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(lo, hi)
+        ax.set_xlabel('y (age)')
+        ax.set_ylabel('y_pred')
+        ax.legend(fontsize=8, loc='upper left', frameon=False)
+    ax = axes[2]
+    g = df.groupby(np.round(y).astype(int))
+    ax.plot([lo, hi], [lo, hi], 'k:', lw=1, label='y = x')
+    ax.plot(g['y_pred_clean'].mean(), color='black', lw=1.5, label='clean val')
+    ax.plot(g['y_pred_augmix'].mean(), color='#ee6633', lw=1.5, label='AugMix val')
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_xlabel('y (age)')
+    ax.set_ylabel('mean y_pred per age')
+    ax.set_title('mean prediction per age', fontsize=10)
+    ax.legend(fontsize=8, loc='upper left', frameon=False)
+    fig.suptitle(f'pretrained model before retraining, {len(df)} val images\n{title}', fontsize=11)
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return out
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('run_dir')
