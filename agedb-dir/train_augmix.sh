@@ -39,6 +39,8 @@ MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone =
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature, relative to the mean squared teacher distance
+FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
+FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
 FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
 EPOCH="${EPOCH:-10}"                       # stage 2 epochs
 EXTRA="${EXTRA:-}"
@@ -89,6 +91,8 @@ python train_augmix.py \
     --adapt_epoch "$ADAPT_EPOCH" \
     --fbmc_tau "$FBMC_TAU" \
     --fbmc_tau_relative \
+    --fbmc_dist "$FBMC_DIST" \
+    --fbmc_pca "$FBMC_PCA" \
     --fc_input "$FC_INPUT" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \

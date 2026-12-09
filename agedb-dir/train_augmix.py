@@ -5,7 +5,10 @@ feature-level BMC loss alone, --adapt_epoch epochs at --adapt_lr, the regression
 gets the source augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is AugMix-ed -> A(x).
 A frozen teacher (the pretrained model, eval mode) maps x to z^c = f0(x), the student maps A(x) to z^a = f(A(x)):
     L_FBMC = -1/N sum_i log [ exp(-|z_i^a - z_i^c|^2 / tau) / sum_j exp(-|z_i^a - z_j^c|^2 / tau) ]
-(tau = --fbmc_tau, or --fbmc_tau * mean squared teacher distance of the batch with --fbmc_tau_relative). Model
+(tau = --fbmc_tau, or --fbmc_tau * mean squared teacher distance of the batch with --fbmc_tau_relative;
+--fbmc_dist l1: L1 distance instead of the squared Euclidean one; --fbmc_pca K: distances between the projections
+on the top-K principal components of the teacher's clean training features, fitted once per pretrained checkpoint
+and cached next to it as fbmc_pca_<dataset>.pt). Model
 selection as train.py (val metric, bMAE with --balanced_metric) with the pretrained head on the adapted features;
 the best epoch goes to stage 2 (stage1_ckpt.best.pth.tar, {split}_stage1.csv).
 Stage 2: exactly train.py --retrain fc on the adapted backbone: the head is re-initialised (unless --keep_head) and
@@ -104,7 +107,12 @@ parser.add_argument('--adapt_epoch', type=int, default=10, help='stage 1 epochs 
 parser.add_argument('--adapt_lr', type=float, default=None, help='stage 1 learning rate (default: --lr)')
 parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature')
 parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
-                    help='tau = fbmc_tau * mean squared teacher distance of the batch')
+                    help='tau = fbmc_tau * mean teacher distance of the batch (squared L2 or L1, see --fbmc_dist)')
+parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
+                    help='FBMC distance: squared Euclidean (l2, the BMC kernel) or L1')
+parser.add_argument('--fbmc_pca', type=int, default=0,
+                    help='> 0: FBMC on the top-K principal components of the teacher clean training features '
+                         '(fitted once, cached in the pretrained folder as fbmc_pca_<dataset>.pt); 0: no PCA')
 # stage 2
 parser.add_argument('--fc_input', type=str, default='augmix', choices=['augmix', 'clean'],
                     help='stage 2 trains the head on the AugMix-ed or on the clean (train.py) training images')
@@ -177,7 +185,9 @@ if args.balanced_metric:
     args.store_name += f'_balanced_metric'
 args.store_name += (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
                     + (f'_adapt-{args.adapt}{args.adapt_epoch}-lr{args.adapt_lr}-fbmc-t{args.fbmc_tau}'
-                       + ('rel' if args.fbmc_tau_relative else '') if args.adapt != 'none' else '_adapt-none')
+                       + ('rel' if args.fbmc_tau_relative else '') + f'-{args.fbmc_dist}'
+                       + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
+                       else '_adapt-none')
                     + f'_fc-{args.fc_input}' + ('_keephead' if args.keep_head else ''))
 args.store_name = f"{args.dataset}_{args.model}{args.store_name}_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}"
 
@@ -309,7 +319,8 @@ def main():
 
     print(f'=====> {augmix_setting()}')
     print(f'=====> stage 1: adapt={args.adapt}, {args.adapt_epoch} epochs, lr {args.adapt_lr}, FBMC tau '
-          f'{args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else ''))
+          f'{args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '') + f', distance {args.fbmc_dist}'
+          + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else ''))
     print(f'=====> stage 2: head only, input={args.fc_input}, {args.epoch} epochs, lr {args.lr}'
           + (', pretrained head kept' if args.keep_head else ', head re-initialised'))
     # Data
@@ -429,7 +440,13 @@ def main():
         print(f'===> Stage 1: adapt [{args.adapt}] ({sum(p.numel() for p in params)} params) with the FBMC loss, '
               f'{args.adapt_epoch} epochs')
         optimizer = make_optimizer(params, args.adapt_lr)
-        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative)
+        projection = None
+        if args.fbmc_pca > 0:
+            pca_loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
+                                    batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
+                                    pin_memory=True)
+            projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)
+        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection).cuda()
         args.best_loss = 1e5
         for epoch in range(args.adapt_epoch):
             train_loss = train_adapt(train_loader, model, teacher, optimizer, epoch, fbmc)
@@ -526,6 +543,39 @@ def main():
             print(f"===> Saved {plot_bias(os.path.join(args.store_root, args.store_name), train_labels)}")
         except Exception as e:
             print(f"===> plot_bias failed: {e}")
+
+
+@torch.no_grad()
+def load_or_fit_pca(teacher, loader, k):
+    """PCA of the teacher (pretrained model) features of the clean training images (eval transform). It only depends
+    on the checkpoint and the dataset, so it is fitted once and cached next to the checkpoint as
+    fbmc_pca_<dataset>.pt (mean, all components sorted by explained variance, eigenvalues); returns (mean, top-k)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(args.pretrained)), f'fbmc_pca_{args.dataset}.pt')
+    if os.path.isfile(path):
+        pca = torch.load(path, map_location='cpu')
+        print(f'===> Loaded PCA ({pca["n"]} train images) from {path}')
+    else:
+        print(f'===> Fitting PCA on the teacher features of the clean training images -> {path}')
+        teacher.eval()
+        n, s1, s2 = 0, None, None
+        for inputs, _, _ in tqdm(loader):
+            f = teacher(inputs.cuda(non_blocking=True))[1].double()
+            s1 = f.sum(0) if s1 is None else s1 + f.sum(0)
+            s2 = f.T @ f if s2 is None else s2 + f.T @ f
+            n += f.size(0)
+        mean = s1 / n
+        cov = (s2 - n * torch.outer(mean, mean)) / (n - 1)
+        eigvals, eigvecs = torch.linalg.eigh(cov)
+        order = torch.argsort(eigvals, descending=True)
+        pca = {'mean': mean.float().cpu(), 'components': eigvecs[:, order].float().cpu(),
+               'eigvals': eigvals[order].clamp_min(0).float().cpu(), 'n': n, 'pretrained': args.pretrained}
+        tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may fit it at once
+        torch.save(pca, tmp)
+        os.replace(tmp, path)
+    assert 0 < k <= pca['components'].size(1), f"--fbmc_pca {k} > feature dim {pca['components'].size(1)}"
+    ratio = (pca['eigvals'][:k].sum() / pca['eigvals'].sum()).item()
+    print(f'===> FBMC on the top {k} principal components ({100 * ratio:.1f}% of the variance)')
+    return pca['mean'], pca['components'][:, :k]
 
 
 @torch.no_grad()

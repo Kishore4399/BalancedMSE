@@ -4,13 +4,15 @@ import torch
 from fbmc_loss import FeatureBMCLoss
 
 
-def explicit(za, zc, tau):
-    """-1/N sum_i log( exp(-|za_i - zc_i|^2/tau) / sum_j exp(-|za_i - zc_j|^2/tau) ), written out with loops."""
+def explicit(za, zc, tau, dist='l2'):
+    """-1/N sum_i log( exp(-d(za_i, zc_i)/tau) / sum_j exp(-d(za_i, zc_j)/tau) ), written out with loops."""
+    def d(a, b):
+        return (a - b).pow(2).sum() if dist == 'l2' else (a - b).abs().sum()
     n = za.size(0)
     total = 0.
     for i in range(n):
-        num = torch.exp(-(za[i] - zc[i]).pow(2).sum() / tau)
-        den = sum(torch.exp(-(za[i] - zc[j]).pow(2).sum() / tau) for j in range(n))
+        num = torch.exp(-d(za[i], zc[i]) / tau)
+        den = sum(torch.exp(-d(za[i], zc[j]) / tau) for j in range(n))
         total = total - torch.log(num / den)
     return total / n
 
@@ -79,3 +81,34 @@ def test_numerical_stability():
         l = FeatureBMCLoss(tau)(z, zc)
         l.backward()
         assert torch.isfinite(l) and torch.isfinite(z.grad).all()
+
+
+def test_l1_matches_explicit_formula():
+    za, zc = data()
+    for tau in (0.5, 2.0, 10.0):
+        assert torch.allclose(FeatureBMCLoss(tau, dist='l1')(za, zc), explicit(za, zc, tau, 'l1'), atol=1e-10)
+    n = zc.size(0)
+    tau = 0.3 * torch.cdist(zc, zc, p=1).sum() / (n * (n - 1))
+    assert torch.allclose(FeatureBMCLoss(0.3, relative=True, dist='l1')(za, zc), explicit(za, zc, tau, 'l1'),
+                          atol=1e-10)
+
+
+def test_l1_clean_feature_is_stationary():
+    """With L1 the positive itself is a stationary point: at za = zc the loss cannot be lowered by small moves."""
+    _, zc = data()
+    loss = FeatureBMCLoss(1.0, dist='l1')
+    base = loss(zc.clone(), zc)
+    g = torch.Generator().manual_seed(2)
+    for _ in range(20):
+        step = 1e-4 * torch.randn(zc.shape, generator=g, dtype=zc.dtype)
+        assert loss(zc + step, zc) >= base - 1e-9
+
+
+def test_projection():
+    """projection = (mean, W): the loss equals the loss on (z - mean) @ W."""
+    za, zc = data(d=8)
+    g = torch.Generator().manual_seed(3)
+    mean = torch.randn(8, generator=g, dtype=za.dtype)
+    w = torch.linalg.qr(torch.randn(8, 3, generator=g, dtype=za.dtype))[0]
+    lp = FeatureBMCLoss(1.0, projection=(mean, w)).double()(za, zc)
+    assert torch.allclose(lp, explicit((za - mean) @ w, (zc - mean) @ w, 1.0), atol=1e-10)
