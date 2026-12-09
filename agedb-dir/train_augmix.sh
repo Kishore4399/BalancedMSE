@@ -32,9 +32,9 @@
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-# MODES=bnfc LAMBDA_REL=100.0 REL_TAU=0.2 EPOCH=30 \
-#       EXTRA="--rel_loss fbmc --rel_tau_relative" \
-#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
+MODES=bnfc LAMBDA_REL=100.0 REL_TAU=0.2 EPOCH=30 \
+      EXTRA="--rel_loss fbmc --rel_tau_relative" \
+      bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
