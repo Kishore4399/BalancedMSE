@@ -259,10 +259,13 @@ def predict(net, loader):
 
 
 def augmix_check(net, df_retrain, val_loader, train_labels):
-    """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on the
-    AugMix-ed training images (retrain split, training geometry + one fixed AugMix view each). Saves
+    """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on as many
+    AugMix-ed training images (uniform random subset of the retrain split, seeded by --seed; training geometry + one
+    fixed AugMix view each). Saves
     augmix_check_val_clean.csv, augmix_check_train_augmix.csv and augmix_check.png (y_pred vs y scatter)."""
-    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size,
+    n_val = len(val_loader.dataset)
+    df_sub = df_retrain.sample(n=min(n_val, len(df_retrain)), random_state=args.seed)   # uniform, same size as val
+    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_sub, img_size=args.img_size,
                                             split='val', train_geometry=True),
                             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
     run_dir = os.path.join(args.store_root, args.store_name)
