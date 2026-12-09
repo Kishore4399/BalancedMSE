@@ -219,19 +219,25 @@ class AgeDBAugMix(AgeDB):
 
 
 class AgeDBAugMixEval(AgeDB):
-    """Val / test image -> (A(x), label, weight) with the eval geometry (Resize only) and one fixed AugMix view per
-    image (seeded by --seed and the index, identical in every run with the same AugMix setting)."""
+    """Image -> (A(x), label, weight) with one fixed AugMix view per image (seeded by --seed and the index, identical
+    in every run with the same AugMix setting). train_geometry=True: x first gets the training geometry
+    (RandomCrop(padding 16) + horizontal flip, also seeded), i.e. what the student sees during training."""
 
-    def __init__(self, *a, **kw):
+    def __init__(self, *a, train_geometry=False, **kw):
         super().__init__(*a, **kw)
         self.resize = transforms.Resize((self.img_size, self.img_size))
         self.ops = OP_SETS[args.aug_ops]
+        self.train_geometry = train_geometry
 
     def __getitem__(self, index):
         index = index % len(self.df)
         row = self.df.iloc[index]
         rng = np.random.default_rng(args.seed * 1000003 + index)
         img = self.resize(Image.open(os.path.join(self.data_dir, row['path'])).convert('RGB'))
+        if self.train_geometry:
+            img = crop_pad(img, 0, rng)
+            if rng.random() < 0.5:
+                img = hflip(img, 0, rng)
         aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
         aug = ((aug - 0.5) / 0.5).transpose(2, 0, 1).copy()
         label = np.asarray([row['age']]).astype('float32')
@@ -244,22 +250,27 @@ def augmix_setting():
 
 
 @torch.no_grad()
-def augmix_check(net, df_val, val_loader, train_labels):
-    """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on one fixed
-    AugMix view of each, saved as val_augmix_check.csv and val_augmix_check.png (y_pred vs y scatter, clean vs AugMix)."""
-    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_val, img_size=args.img_size, split='val'),
+def predict(net, loader):
+    preds, labels = [], []
+    for inputs, targets, _ in loader:
+        preds.append(net(inputs.cuda(non_blocking=True))[0].float().cpu().numpy().reshape(-1))
+        labels.append(np.asarray(targets).reshape(-1))
+    return pd.DataFrame({'y_true': np.concatenate(labels), 'y_pred': np.concatenate(preds)})
+
+
+def augmix_check(net, df_retrain, val_loader, train_labels):
+    """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on the
+    AugMix-ed training images (retrain split, training geometry + one fixed AugMix view each). Saves
+    augmix_check_val_clean.csv, augmix_check_train_augmix.csv and augmix_check.png (y_pred vs y scatter)."""
+    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size,
+                                            split='val', train_geometry=True),
                             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-    out = {}
-    for name, loader in (('clean', val_loader), ('augmix', aug_loader)):
-        preds, labels = [], []
-        for inputs, targets, _ in loader:
-            preds.append(net(inputs.cuda(non_blocking=True))[0].float().cpu().numpy().reshape(-1))
-            labels.append(np.asarray(targets).reshape(-1))
-        out[name], y = np.concatenate(preds), np.concatenate(labels)
     run_dir = os.path.join(args.store_root, args.store_name)
-    df = pd.DataFrame({'y_true': y, 'y_pred_clean': out['clean'], 'y_pred_augmix': out['augmix']})
-    df.to_csv(os.path.join(run_dir, 'val_augmix_check.csv'), index=False)
-    path = plot_augmix_check(df, train_labels, os.path.join(run_dir, 'val_augmix_check.png'), augmix_setting())
+    clean, aug = predict(net, val_loader), predict(net, aug_loader)
+    clean.to_csv(os.path.join(run_dir, 'augmix_check_val_clean.csv'), index=False)
+    aug.to_csv(os.path.join(run_dir, 'augmix_check_train_augmix.csv'), index=False)
+    path = plot_augmix_check(clean, aug, train_labels, os.path.join(run_dir, 'augmix_check.png'), augmix_setting(),
+                             aug_name=f'AugMix {args.retrain_split}')
     print(f'===> Saved {path}')
 
 
@@ -391,7 +402,7 @@ def main():
         if not args.keep_head:
             model.module.linear.reset_parameters()
         try:   # pretrained model on clean vs AugMix-ed val images, before training
-            augmix_check(teacher, df_val, val_loader, train_labels)
+            augmix_check(teacher, df_retrain, val_loader, train_labels)
         except Exception as e:
             print(f"===> augmix check failed: {e}")
 
