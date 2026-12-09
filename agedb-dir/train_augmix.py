@@ -5,8 +5,9 @@ feature-level BMC loss alone, --adapt_epoch epochs at --adapt_lr, the regression
 gets the source augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is AugMix-ed -> A(x).
 A frozen teacher (the pretrained model, eval mode) maps x to z^c = f0(x), the student maps A(x) to z^a = f(A(x)):
     L_FBMC = -1/N sum_i log [ exp(-|z_i^a - z_i^c|^2 / tau) / sum_j exp(-|z_i^a - z_j^c|^2 / tau) ]
-(tau = --fbmc_tau, or --fbmc_tau * mean squared teacher distance of the batch with --fbmc_tau_relative). The last
-epoch is kept (stage1_ckpt.pth.tar, {split}_stage1.csv = pretrained head on the adapted features).
+(tau = --fbmc_tau, or --fbmc_tau * mean squared teacher distance of the batch with --fbmc_tau_relative). Model
+selection as train.py (val metric, bMAE with --balanced_metric) with the pretrained head on the adapted features;
+the best epoch goes to stage 2 (stage1_ckpt.best.pth.tar, {split}_stage1.csv).
 Stage 2: exactly train.py --retrain fc on the adapted backbone: the head is re-initialised (unless --keep_head) and
 retrained alone with the train.py criterion (weighted L1 with --reweight, or Balanced MSE with --bmse), on the
 AugMix-ed (--fc_input augmix) or the clean (--fc_input clean, the train.py input) training images, --epoch epochs,
@@ -99,7 +100,7 @@ parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operati
 # stage 1: backbone adaptation with the feature-level BMC loss
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone', 'none'],
                     help='stage 1 adapts BN gamma / beta (bn), every backbone parameter (backbone) or nothing (none)')
-parser.add_argument('--adapt_epoch', type=int, default=10, help='stage 1 epochs (the last one is kept)')
+parser.add_argument('--adapt_epoch', type=int, default=10, help='stage 1 epochs (best epoch by the val metric)')
 parser.add_argument('--adapt_lr', type=float, default=None, help='stage 1 learning rate (default: --lr)')
 parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature')
 parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
@@ -429,18 +430,32 @@ def main():
               f'{args.adapt_epoch} epochs')
         optimizer = make_optimizer(params, args.adapt_lr)
         fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative)
+        args.best_loss = 1e5
         for epoch in range(args.adapt_epoch):
             train_loss = train_adapt(train_loader, model, teacher, optimizer, epoch, fbmc)
-            # monitoring only: the pretrained head on the adapted features
-            val_loss_mse, val_loss_l1, _, _, mean_L1 = validate(val_loader, model, train_labels=train_labels)
+            # model selection as train.py, with the pretrained head on the adapted features
+            val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
+                                                                                    train_labels=train_labels)
+            loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
+            if args.balanced_metric:
+                loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
+            is_best = loss_metric < args.best_loss
+            if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
+                is_best = True
+            args.best_loss = min(loss_metric, args.best_loss)
+            save_checkpoint(args, {'epoch': epoch + 1, 'model': args.model, 'best_loss': args.best_loss,
+                                   'state_dict': model.state_dict(), 'optimizer': optimizer.state_dict()},
+                            is_best, prefix='stage1_')
             print(f"[stage 1] Epoch #{epoch}: FBMC [{train_loss:.4f}]; val (pretrained head): "
-                  f"L1 [{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]")
+                  f"L1 [{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]; best {args.best_loss:.4f}")
             tb_logger.log_value('stage1_fbmc', train_loss, epoch)
+            tb_logger.log_value('stage1_val_l1', val_loss_l1, epoch)
             tb_logger.log_value('stage1_val_bmae', mean_L1, epoch)
         for p in params:
             p.requires_grad = False
-        save_checkpoint(args, {'epoch': args.adapt_epoch, 'model': args.model, 'best_loss': 1e5,
-                               'state_dict': model.state_dict()}, False, prefix='stage1_')
+        stage1 = torch.load(f"{args.store_root}/{args.store_name}/stage1_ckpt.best.pth.tar")
+        model.load_state_dict(stage1['state_dict'])
+        print(f"===> Stage 1 done: best epoch {stage1['epoch']}, best val loss {stage1['best_loss']:.4f}")
         for split, loader in dump_loaders.items():
             dump_predictions(loader, model, f'{split}_stage1.csv')
 
