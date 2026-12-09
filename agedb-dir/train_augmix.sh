@@ -20,7 +20,6 @@
 #   MAX_PARALLEL=4 bash train_augmix.sh '...'   # at most 4 tasks running at the same time
 #   LAMBDA_REL=0 bash train_augmix.sh '...'     # reg loss on AugMix-ed images only (baseline)
 #   EXTRA="--keep_head" bash train_augmix.sh '...'   # any further train_augmix.py options
-#   EXTRA="--rel_loss fbmc --rel_tau_relative" REL_TAU=0.1 bash train_augmix.sh '...'   # feature-level BMC loss
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
@@ -92,6 +91,7 @@ python train_augmix.py \
     --retrain_split "train" \
     --balance "none" \
     --loss l1 \
+    --rel_loss fbmc \
     --balanced_metric \
     --reweight sqrt_inv \
     --lambda_rel 100.0 \
