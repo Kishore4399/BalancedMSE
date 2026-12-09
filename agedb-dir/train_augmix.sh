@@ -23,7 +23,13 @@
 #   EXTRA="--rel_loss fbmc --rel_tau_relative" bash train_augmix.sh '...'   # feature-level BMC loss as relational loss
 #   FBMC on the SQINV+RankSim checkpoint, BN + head, 30 epochs (one task per matched run and mode):
 #   MODES=bnfc LAMBDA_REL=1.0 REL_TAU=0.1 EPOCH=30 EXTRA="--rel_loss fbmc --rel_tau_relative" \
-#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026-11-18-18:38:06*' 
+#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026-11-18-18:38:06*'
+#
+# Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bnfc LAMBDA_REL=1.0 REL_TAU=0.1 EPOCH=30 \
+#       EXTRA="--rel_loss fbmc --rel_tau_relative" \
+#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026-11-18-18:38:06*'
+#   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
@@ -59,6 +65,12 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     echo "$N tasks (modes: $MODES), list: $TASK_LIST"
     awk '{n=split($2,p,"/"); printf "  %3d  %-5s %s\n", NR-1, $1, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
+    if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
+        for ((i = 0; i < N; i++)); do
+            SLURM_ARRAY_TASK_ID=$i TASK_LIST="$TASK_LIST" bash "$SCRIPT" || echo "task $i failed"
+        done
+        exit 0
+    fi
     sbatch --array=0-$((N - 1))${MAX_PARALLEL:+%$MAX_PARALLEL} --export=ALL,TASK_LIST="$TASK_LIST" "$SCRIPT"
     exit $?
 fi
