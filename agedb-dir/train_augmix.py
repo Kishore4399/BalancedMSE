@@ -262,18 +262,24 @@ def augmix_check(net, df_retrain, val_loader, train_labels):
     """Before training: predictions of the pretrained model (net = teacher) on the clean val images and on as many
     AugMix-ed training images (uniform random subset of the retrain split, seeded by --seed; training geometry + one
     fixed AugMix view each). Saves
-    augmix_check_val_clean.csv, augmix_check_train_augmix.csv and augmix_check.png (y_pred vs y scatter)."""
+    augmix_check_val_clean.csv, augmix_check_train_augmix.csv, augmix_check_train_clean.csv (the same training
+    images without augmentation) and augmix_check.png (y_pred vs y scatter)."""
     n_val = len(val_loader.dataset)
     df_sub = df_retrain.sample(n=min(n_val, len(df_retrain)), random_state=args.seed)   # uniform, same size as val
     aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_sub, img_size=args.img_size,
                                             split='val', train_geometry=True),
                             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
     run_dir = os.path.join(args.store_root, args.store_name)
-    clean, aug = predict(net, val_loader), predict(net, aug_loader)
+    clean_train_loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_sub, img_size=args.img_size, split='val'),
+                                    batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
+                                    pin_memory=True)   # the same training images, clean (eval transform)
+    clean, aug, clean_train = predict(net, val_loader), predict(net, aug_loader), predict(net, clean_train_loader)
     clean.to_csv(os.path.join(run_dir, 'augmix_check_val_clean.csv'), index=False)
     aug.to_csv(os.path.join(run_dir, 'augmix_check_train_augmix.csv'), index=False)
+    clean_train.to_csv(os.path.join(run_dir, 'augmix_check_train_clean.csv'), index=False)
     path = plot_augmix_check(clean, aug, train_labels, os.path.join(run_dir, 'augmix_check.png'), augmix_setting(),
-                             aug_name=f'AugMix {args.retrain_split}')
+                             aug_name=f'AugMix {args.retrain_split}', clean_train=clean_train,
+                             clean_train_name=f'clean {args.retrain_split}')
     print(f'===> Saved {path}')
 
 

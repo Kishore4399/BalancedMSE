@@ -131,10 +131,11 @@ def plot_bias(run_dir, train_labels, out=None, title=None):
     return out
 
 
-def plot_augmix_check(clean, aug, train_labels, out, title='', aug_name='AugMix train'):
+def plot_augmix_check(clean, aug, train_labels, out, title='', aug_name='AugMix train', clean_train=None,
+                      clean_train_name='clean train'):
     """clean / aug: DataFrames (y_true, y_pred) of the pretrained model on the clean val images and on the AugMix-ed
     training images. Left / middle: y_pred vs y scatter (shot colours, y = x, least-squares line); right: mean
-    prediction per age of both."""
+    prediction per age of both (+ clean_train: the same training images without augmentation)."""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -163,7 +164,10 @@ def plot_augmix_check(clean, aug, train_labels, out, title='', aug_name='AugMix 
         ax.legend(fontsize=8, loc='upper left', frameon=False)
     ax = axes[2]
     ax.plot([lo, hi], [lo, hi], 'k:', lw=1, label='y = x')
-    for df, name, c in ((clean, 'clean val', 'black'), (aug, aug_name, '#ee6633')):
+    curves = [(clean, 'clean val', 'black'), (aug, aug_name, '#ee6633')]
+    if clean_train is not None:
+        curves.append((clean_train, clean_train_name, '#2a7ae2'))
+    for df, name, c in curves:
         g = df.groupby(np.round(df['y_true']).astype(int))['y_pred'].mean()
         ax.plot(g.index, g.values, color=c, lw=1.5, label=name)
     ax.set_xlim(lo, hi)
