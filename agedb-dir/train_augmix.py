@@ -8,6 +8,11 @@
        P_ij = softmax_j(-|f0(x_i) - f0(x_j)| / (s tau))                (neighbours in the teacher's clean space)
        Q_ij = softmax_j(-|f(A(x_i)) - f0(x_j)| / (s tau))              (AugMix-ed student anchor -> clean teacher)
        L_rel = mean_i KL(P_i || Q_i),   s = mean teacher distance over the off-diagonal pairs of the batch.
+   --rel_loss fbmc instead uses the feature-level BMC loss (BMC of Balanced MSE in feature space; the AugMix-ed
+   student feature is the query, its own clean teacher feature the positive, all clean teacher features of the batch
+   the candidates, j = 1..N including i):
+       L_FBMC = -1/N sum_i log [ exp(-|z_i^a - z_i^c|^2 / tau) / sum_j exp(-|z_i^a - z_j^c|^2 / tau) ]
+   with tau = --rel_tau, or tau = --rel_tau * mean squared teacher distance of the batch with --rel_tau_relative.
 Everything else (data, splits, reweighting, optimizer, lr schedule, BN running stats frozen, head
 re-initialisation, model selection, metrics, checkpoints, {split}_before/after.csv) is as in train.py.
 """
@@ -21,6 +26,7 @@ from collections import defaultdict
 from scipy.stats import gmean
 
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.backends.cudnn as cudnn
 from torch.utils.data import DataLoader
 from tensorboard_logger import Logger
@@ -31,6 +37,7 @@ from datasets import AgeDB
 from utils import *
 from balanaced_mse import *
 from plot_bias import plot_bias
+from fbmc_loss import FeatureBMCLoss
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
 from PIL import Image
 import torchvision.transforms as transforms
@@ -97,6 +104,10 @@ parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operati
 parser.add_argument('--lambda_rel', type=float, default=1., help='weight of the relational loss (0: reg loss only)')
 parser.add_argument('--rel_tau', type=float, default=0.1,
                     help='relational loss temperature on the distances divided by their batch mean')
+parser.add_argument('--rel_loss', type=str, default='kl', choices=['kl', 'fbmc'],
+                    help='kl: KL between teacher / student neighbour distributions; fbmc: feature-level BMC loss')
+parser.add_argument('--rel_tau_relative', action='store_true', default=False,
+                    help='fbmc: tau = rel_tau * mean squared teacher distance of the batch (kl is always relative)')
 parser.add_argument('--keep_head', action='store_true', default=False,
                     help='keep the pretrained regressor instead of re-initialising it (train.py re-initialises)')
 
@@ -162,7 +173,7 @@ if args.bmse:
 if args.balanced_metric:
     args.store_name += f'_balanced_metric'
 args.store_name += (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
-                    f'_rel{args.lambda_rel}-t{args.rel_tau}' + ('_keephead' if args.keep_head else ''))
+                    f'_{args.rel_loss}{args.lambda_rel}-t{args.rel_tau}' + ('rel' if args.rel_tau_relative else '') + ('_keephead' if args.keep_head else ''))
 args.store_name = f"{args.dataset}_{args.model}{args.store_name}_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}"
 
 prepare_folders(args)
@@ -468,9 +479,12 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
         losses = AverageMeter(f'Loss ({args.loss.upper()})', ':.3f')
     reg_losses = AverageMeter('Reg', ':.3f')
     rel_losses = AverageMeter('Rel', ':.4f')
+    norm_aug = AverageMeter('|f(A(x))|', ':.2f')   # student feature norm (watch for inflation with fbmc)
+    norm_clean = AverageMeter('|f0(x)|', ':.2f')
+    fbmc = FeatureBMCLoss(args.rel_tau, args.rel_tau_relative)
     progress = ProgressMeter(
         len(train_loader),
-        [batch_time, data_time, losses, reg_losses, rel_losses],
+        [batch_time, data_time, losses, reg_losses, rel_losses, norm_aug, norm_clean],
         prefix="Epoch: [{}]".format(epoch)
     )
 
@@ -479,7 +493,7 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
         l2 = AverageMeter('L2', ':.5f')
         progress = ProgressMeter(
             len(train_loader),
-            [batch_time, data_time, losses, reg_losses, rel_losses, noise_var, l2],
+            [batch_time, data_time, losses, reg_losses, rel_losses, norm_aug, norm_clean, noise_var, l2],
             prefix="Epoch: [{}]".format(epoch)
         )
 
@@ -501,11 +515,17 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
             reg_loss = criterion(outputs, targets)
         else:
             reg_loss = criterion(outputs, targets, weights)
-        rel_loss = relational_loss(feat_aug, feat_clean, args.rel_tau) if args.lambda_rel > 0 \
-            else torch.zeros((), device=outputs.device)
+        if args.lambda_rel == 0:
+            rel_loss = torch.zeros((), device=outputs.device)
+        elif args.rel_loss == 'fbmc':
+            rel_loss = fbmc(feat_aug, feat_clean)
+        else:
+            rel_loss = relational_loss(feat_aug, feat_clean, args.rel_tau)
         loss = reg_loss + args.lambda_rel * rel_loss
         reg_losses.update(reg_loss.item(), inputs.size(0))
         rel_losses.update(rel_loss.item(), inputs.size(0))
+        norm_aug.update(feat_aug.detach().norm(dim=1).mean().item(), inputs.size(0))
+        norm_clean.update(feat_clean.norm(dim=1).mean().item(), inputs.size(0))
         assert not (np.isnan(loss.item()) or loss.item() > 1e6), f"Loss explosion: {loss.item()}"
 
         losses.update(loss.item(), inputs.size(0))
