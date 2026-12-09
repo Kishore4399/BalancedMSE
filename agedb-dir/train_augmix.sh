@@ -30,6 +30,9 @@
 # Do not put such a command (bash train_augmix.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_EPOCH=10 FBMC_TAU=0.2 EPOCH=30 \
+#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
+
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
 MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone = whole backbone, none = no adaptation
@@ -90,6 +93,8 @@ python train_augmix.py \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     --loss l1 \
+    --bmse \
+    --imp bmc \
     --balanced_metric \
     --reweight none \
     --optimizer adam \
