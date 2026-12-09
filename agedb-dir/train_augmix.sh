@@ -38,7 +38,7 @@ MODES=bnfc LAMBDA_REL=100.0 REL_TAU=0.2 EPOCH=30 \
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
-MODES="${MODES:-bnfc}"               # bnfc = BN + last layer, all = every parameter (fc: features fixed, L_rel has no effect)
+MODES="${MODES:-bnfc}"               # bnfc = BN + head, all = every parameter, fc = two stages: bnfc, then head only with the reg loss (EXTRA="--fc_epoch N")
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 LAMBDA_REL="${LAMBDA_REL:-1.0}"            # weight of the relational loss
 REL_TAU="${REL_TAU:-0.1}"                  # relational loss temperature

@@ -13,6 +13,10 @@
    the candidates, j = 1..N including i):
        L_FBMC = -1/N sum_i log [ exp(-|z_i^a - z_i^c|^2 / tau) / sum_j exp(-|z_i^a - z_j^c|^2 / tau) ]
    with tau = --rel_tau, or tau = --rel_tau * mean squared teacher distance of the batch with --rel_tau_relative.
+--retrain fc (two stages): stage 1 = bnfc (BN gamma / beta + head, reg loss + lambda_rel * relational loss,
+--epoch epochs, best epoch by the val metric -> stage1_ckpt.best.pth.tar, {split}_stage1.csv); stage 2 = from the
+stage-1 best model, only the head is retrained (continuing from the stage-1 head) on the AugMix-ed images with the
+reg loss alone (--fc_epoch epochs, best epoch by the val metric -> ckpt.best.pth.tar).
 Everything else (data, splits, reweighting, optimizer, lr schedule, BN running stats frozen, head
 re-initialisation, model selection, metrics, checkpoints, {split}_before/after.csv) is as in train.py.
 """
@@ -83,6 +87,8 @@ parser.add_argument('--reweight', type=str, default='none', choices=['none', 'sq
 parser.add_argument('--retrain_fc', action='store_true', default=False,
                     help='whether to retrain last regression layer (regressor); same as --retrain fc')
 # DFR-style retraining
+parser.add_argument('--fc_epoch', type=int, default=None,
+                    help='--retrain fc, stage 2: epochs of the head-only retraining (default: --epoch)')
 parser.add_argument('--retrain', type=str, default='none', choices=['none', 'fc', 'bnfc', 'all'],
                     help='which params get gradients when retraining from --pretrained: fc / BN affine + fc / all '
                          '(BN running stats are frozen in all modes)')
@@ -166,6 +172,11 @@ if args.retrain != 'none':
     args.store_name += f'_retrain_{args.retrain}_{args.retrain_split}_bal-{args.balance}'
     if args.balance == 'subset':
         args.store_name += f'{args.subset_per_bin}_seed{args.seed}'
+if args.fc_epoch is None:
+    args.fc_epoch = args.epoch
+if args.retrain == 'fc':
+    args.store_name += f'_bnfc{args.epoch}-fc{args.fc_epoch}'
+args.stage = 1   # --retrain fc: 1 = BN + head (reg + relational loss), 2 = head only (reg loss)
 if args.bmse:
     args.store_name += f'_{args.imp}_{args.init_noise_sigma}_{args.sigma_lr}'
     if args.imp == 'gai':
@@ -378,10 +389,11 @@ def main():
         return
 
     if args.retrain in ('fc', 'bnfc'):
-        print(f'===> Retrain [{args.retrain}] only!')
+        print(f'===> Retrain [{args.retrain}] only!' + (' Stage 1: BN + head, stage 2: head only.'
+                                                        if args.retrain == 'fc' else ''))
         for name, param in model.module.named_parameters():
             param.requires_grad = name.startswith('linear.')
-        if args.retrain == 'bnfc':
+        if args.retrain in ('fc', 'bnfc'):   # fc: stage 1 trains BN + head as bnfc
             for m in model.module.modules():
                 if isinstance(m, nn.BatchNorm2d):
                     for param in m.parameters():
@@ -446,34 +458,60 @@ def main():
     else:
         criterion = globals()[f"weighted_{args.loss}_loss"]
 
-    for epoch in range(args.start_epoch, args.epoch):
-        adjust_learning_rate(optimizer, epoch, args)
-        train_loss = train(train_loader, model, teacher, optimizer, epoch, criterion)
-        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
-                                                                                train_labels=train_labels)
+    def run_stage(optimizer, n_epochs, start_epoch=0, prefix='', log_offset=0):
+        for epoch in range(start_epoch, n_epochs):
+            adjust_learning_rate(optimizer, epoch, args)
+            train_loss = train(train_loader, model, teacher, optimizer, epoch, criterion)
+            val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
+                                                                                    train_labels=train_labels)
 
-        loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
-        if args.balanced_metric:
-            loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
-        is_best = loss_metric < args.best_loss
-        if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
-            is_best = True
-        args.best_loss = min(loss_metric, args.best_loss)
-        print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
-        save_checkpoint(args, {
-            'epoch': epoch + 1,
-            'model': args.model,
-            'best_loss': args.best_loss,
-            'state_dict': model.state_dict(),
-            'optimizer': optimizer.state_dict(),
-        }, is_best)
-        print(f"Epoch #{epoch}: Train loss [{train_loss:.4f}]; "
-              f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}]")
+            loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
+            if args.balanced_metric:
+                loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
+            is_best = loss_metric < args.best_loss
+            if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
+                is_best = True
+            args.best_loss = min(loss_metric, args.best_loss)
+            print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
+            save_checkpoint(args, {
+                'epoch': epoch + 1,
+                'model': args.model,
+                'best_loss': args.best_loss,
+                'state_dict': model.state_dict(),
+                'optimizer': optimizer.state_dict(),
+            }, is_best, prefix=prefix)
+            print(f"[stage {args.stage}] Epoch #{epoch}: Train loss [{train_loss:.4f}]; "
+                  f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}]")
 
-        tb_logger.log_value('train_loss', train_loss, epoch)
-        tb_logger.log_value('val_loss_mse', val_loss_mse, epoch)
-        tb_logger.log_value('val_loss_l1', val_loss_l1, epoch)
-        tb_logger.log_value('val_loss_gmean', val_loss_gmean, epoch)
+            tb_logger.log_value('train_loss', train_loss, log_offset + epoch)
+            tb_logger.log_value('val_loss_mse', val_loss_mse, log_offset + epoch)
+            tb_logger.log_value('val_loss_l1', val_loss_l1, log_offset + epoch)
+            tb_logger.log_value('val_loss_gmean', val_loss_gmean, log_offset + epoch)
+
+    if args.retrain != 'fc':
+        run_stage(optimizer, args.epoch, start_epoch=args.start_epoch)
+    else:
+        # stage 1: BN + head, reg loss + relational loss
+        run_stage(optimizer, args.epoch, start_epoch=args.start_epoch, prefix='stage1_')
+        stage1 = torch.load(f"{args.store_root}/{args.store_name}/stage1_ckpt.best.pth.tar")
+        model.load_state_dict(stage1['state_dict'])
+        print("=" * 120)
+        print(f"Stage 1 done: best epoch {stage1['epoch']}, best val loss {stage1['best_loss']:.4f}")
+        for split, loader in dump_loaders.items():
+            dump_predictions(loader, model, f'{split}_stage1.csv')
+        # stage 2: head only (continuing from the stage-1 head), reg loss on the AugMix-ed images
+        args.stage = 2
+        args.best_loss = 1e5   # stage-2 model selection among the stage-2 epochs
+        for name, param in model.module.named_parameters():
+            param.requires_grad = name.startswith('linear.')
+        head = [p for p in model.parameters() if p.requires_grad]
+        print(f'===> Stage 2: retrain the head only ({sum(p.numel() for p in head)} params), reg loss only, '
+              f'{args.fc_epoch} epochs')
+        optimizer = torch.optim.Adam(head, lr=args.lr) if args.optimizer == 'adam' else \
+            torch.optim.SGD(head, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
+        if args.bmse and not args.fix_noise_sigma:
+            optimizer.add_param_group({'params': criterion.noise_sigma, 'lr': args.sigma_lr, 'name': 'noise_sigma'})
+        run_stage(optimizer, args.fc_epoch, log_offset=args.epoch)
 
     # test with best checkpoint
     print("=" * 120)
@@ -585,13 +623,14 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
             reg_loss = criterion(outputs, targets)
         else:
             reg_loss = criterion(outputs, targets, weights)
-        if args.lambda_rel == 0:
+        lambda_rel = 0. if args.stage == 2 else args.lambda_rel   # --retrain fc stage 2: reg loss only
+        if lambda_rel == 0:
             rel_loss = torch.zeros((), device=outputs.device)
         elif args.rel_loss == 'fbmc':
             rel_loss = fbmc(feat_aug, feat_clean)
         else:
             rel_loss = relational_loss(feat_aug, feat_clean, args.rel_tau)
-        loss = reg_loss + args.lambda_rel * rel_loss
+        loss = reg_loss + lambda_rel * rel_loss
         reg_losses.update(reg_loss.item(), inputs.size(0))
         rel_losses.update(rel_loss.item(), inputs.size(0))
         assert not (np.isnan(loss.item()) or loss.item() > 1e6), f"Loss explosion: {loss.item()}"
