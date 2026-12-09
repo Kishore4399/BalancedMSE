@@ -479,12 +479,10 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
         losses = AverageMeter(f'Loss ({args.loss.upper()})', ':.3f')
     reg_losses = AverageMeter('Reg', ':.3f')
     rel_losses = AverageMeter('Rel', ':.4f')
-    norm_aug = AverageMeter('|f(A(x))|', ':.2f')   # student feature norm (watch for inflation with fbmc)
-    norm_clean = AverageMeter('|f0(x)|', ':.2f')
     fbmc = FeatureBMCLoss(args.rel_tau, args.rel_tau_relative)
     progress = ProgressMeter(
         len(train_loader),
-        [batch_time, data_time, losses, reg_losses, rel_losses, norm_aug, norm_clean],
+        [batch_time, data_time, losses, reg_losses, rel_losses],
         prefix="Epoch: [{}]".format(epoch)
     )
 
@@ -493,7 +491,7 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
         l2 = AverageMeter('L2', ':.5f')
         progress = ProgressMeter(
             len(train_loader),
-            [batch_time, data_time, losses, reg_losses, rel_losses, norm_aug, norm_clean, noise_var, l2],
+            [batch_time, data_time, losses, reg_losses, rel_losses, noise_var, l2],
             prefix="Epoch: [{}]".format(epoch)
         )
 
@@ -524,8 +522,6 @@ def train(train_loader, model, teacher, optimizer, epoch, criterion):
         loss = reg_loss + args.lambda_rel * rel_loss
         reg_losses.update(reg_loss.item(), inputs.size(0))
         rel_losses.update(rel_loss.item(), inputs.size(0))
-        norm_aug.update(feat_aug.detach().norm(dim=1).mean().item(), inputs.size(0))
-        norm_clean.update(feat_clean.norm(dim=1).mean().item(), inputs.size(0))
         assert not (np.isnan(loss.item()) or loss.item() > 1e6), f"Loss explosion: {loss.item()}"
 
         losses.update(loss.item(), inputs.size(0))
