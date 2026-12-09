@@ -32,13 +32,17 @@
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
+# MODES=bnfc LAMBDA_REL=100.0 REL_TAU=0.2 EPOCH=30 \
+#       EXTRA="--rel_loss fbmc --rel_tau_relative" \
+#       bash train_augmix.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
+
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
 MODES="${MODES:-bnfc}"               # bnfc = BN + last layer, all = every parameter (fc: features fixed, L_rel has no effect)
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 LAMBDA_REL="${LAMBDA_REL:-1.0}"            # weight of the relational loss
 REL_TAU="${REL_TAU:-0.1}"                  # relational loss temperature
-EPOCH="${EPOCH:-90}"
+EPOCH="${EPOCH:-10}"
 EXTRA="${EXTRA:-}"
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
@@ -87,7 +91,7 @@ python train_augmix.py \
     --balance "$BALANCE" \
     --loss l1 \
     --balanced_metric \
-    --reweight sqrt_inv \
+    --reweight none \
     --lambda_rel "$LAMBDA_REL" \
     --rel_tau "$REL_TAU" \
     --optimizer adam \
