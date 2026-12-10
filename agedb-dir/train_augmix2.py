@@ -615,12 +615,13 @@ def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc)
         data_time.update(time.time() - end)
         inputs, inputs_aug = inputs.cuda(non_blocking=True), inputs_aug.cuda(non_blocking=True)
         targets, weights = targets.cuda(non_blocking=True), weights.cuda(non_blocking=True)
+        if fbmc is not None:   # teacher first, before the student graph is in memory (as train_augmix.py)
+            with torch.no_grad():
+                _, feat_clean = teacher(inputs)                   # z^c = f0(x), frozen teacher
         outputs_aug, feat_aug = student(inputs_aug)              # z^a = f(A(x)), g(z^a)
         outputs = outputs_aug if args.reg_input == 'augmix' else student(inputs)[0]
         reg = criterion(outputs, targets) if args.bmse else criterion(outputs, targets, weights)
         if fbmc is not None:
-            with torch.no_grad():
-                _, feat_clean = teacher(inputs)                   # z^c = f0(x), frozen teacher
             f_loss = fbmc(feat_aug, feat_clean)
         else:
             f_loss = torch.zeros((), device=outputs.device)
