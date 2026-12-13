@@ -10,39 +10,35 @@
 #SBATCH --output=./log/output/%x_%A_%a.log
 #SBATCH --error=./log/error/%x_%A_%a.log
 
-# train_augmix.py on pretrained checkpoints, one Slurm array task per (checkpoint, mode). Same submission logic as
-# train.sh. Stage 1: adapt BN gamma / beta (mode bn) or the whole backbone (mode backbone) with the feature-level BMC
-# loss (FBMC) on AugMix-ed images; mode none skips it. Stage 2: train.py --retrain fc (head only, reg loss).
+# train_augmix.py (one stage: head + BN / backbone, reg loss + LAMBDA_FBMC * FBMC on AugMix-ed images) on pretrained
+# checkpoints, one Slurm array task per (checkpoint, mode). Same submission logic as train.sh.
+# MODES: bn = head + BN gamma / beta, backbone = head + whole backbone, none = head only (no FBMC, baseline).
+# REG: bmc (Balanced MSE, default), sqrt_inv (sqrt-inverse weighted L1) or l1 (plain L1).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train_augmix.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
-# A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train_augmix.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train_augmix.sh '...'   # at most 4 tasks running at the same time
-#   MODES="none bn backbone" bash train_augmix.sh '...'   # stage 1 variants (none = plain RRT, the baseline)
-#   EXTRA="--keep_head" bash train_augmix.sh '...'        # any further train_augmix.py options
+#   MODES="none bn" REG=sqrt_inv bash train_augmix.sh '...'
+#   EXTRA="--keep_head" bash train_augmix.sh '...'   # any further train_augmix.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_EPOCH=10 FBMC_TAU=0.1 EPOCH=10 \
-#       bash train_augmix.sh 'imdb_wiki_resnet50_sqrt_inv_reg*' \
-#                            'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=bmc LAMBDA_FBMC=1.0 FBMC_TAU=0.2 EPOCH=10 \
+#       bash train_augmix.sh '<run folder glob>'
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
 # Do not put such a command (bash train_augmix.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_EPOCH=10 FBMC_TAU=0.2 EPOCH=30 \
-#       bash train_augmix.sh 'imdb_wiki_resnet50_sqrt_inv_reg*' 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
-
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
-MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone = whole backbone, none = no adaptation
+MODES="${MODES:-bn}"                 # bn = head + BN gamma / beta, backbone = head + backbone, none = head only
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
-ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature, relative to the mean squared teacher distance
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
-FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
-EPOCH="${EPOCH:-10}"                       # stage 2 epochs
+REG_INPUT="${REG_INPUT:-augmix}"           # reg loss on augmix / clean training images
+REG="${REG:-bmc}"                          # bmc / sqrt_inv / l1
+LAMBDA_FBMC="${LAMBDA_FBMC:-1.0}"          # weight of the FBMC loss
+EPOCH="${EPOCH:-10}"                       # epochs (one stage)
 EXTRA="${EXTRA:-}"
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
@@ -82,29 +78,33 @@ fi
 # ---------- task mode: one (mode, checkpoint) per array task ----------
 read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
 echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
+case "$REG" in
+    bmc)      REG_ARGS="--bmse --imp bmc --reweight none" ;;
+    sqrt_inv) REG_ARGS="--reweight sqrt_inv" ;;
+    l1)       REG_ARGS="--reweight none" ;;
+    *) echo "unknown REG=$REG (bmc / sqrt_inv / l1)"; exit 1 ;;
+esac
 python train_augmix.py \
     --dataset imdb_wiki \
     --data_dir "$DATA_DIR" \
     --pretrained "$ckpt" \
     --retrain fc \
     --adapt "$mode" \
-    --adapt_epoch "$ADAPT_EPOCH" \
+    --lambda_fbmc "$LAMBDA_FBMC" \
     --fbmc_tau "$FBMC_TAU" \
     --fbmc_tau_relative \
     --fbmc_dist "$FBMC_DIST" \
     --fbmc_pca "$FBMC_PCA" \
-    --fc_input "$FC_INPUT" \
+    --reg_input "$REG_INPUT" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     --loss l1 \
-    --bmse \
-    --imp bmc \
+    $REG_ARGS \
     --balanced_metric \
-    --reweight none \
     --optimizer adam \
     --lr 0.0001 \
     --epoch "$EPOCH" \
     --batch_size 256 \
     --workers 8 \
-    --store_name augmix_rrt \
+    --store_name augmix2 \
     $EXTRA
