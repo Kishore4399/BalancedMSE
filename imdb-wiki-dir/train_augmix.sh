@@ -24,7 +24,7 @@
 #   EXTRA="--keep_head" bash train_augmix.sh '...'   # any further train_augmix.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=bmc LAMBDA_FBMC=1.0 FBMC_TAU=0.2 EPOCH=10 \
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=bmc LAMBDA_FBMC=1.0 FBMC_TAU=0.2 FBMC_TAU_LEARN=1 FBMC_TAU_LR=2e-4 EPOCH=10 \
 #       bash train_augmix.sh '<run folder glob>'
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
 # Do not put such a command (bash train_augmix.sh ...) uncommented in this file: it would call itself forever.
@@ -35,6 +35,8 @@ DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksi
 MODES="${MODES:-bn}"                 # bn = head + BN gamma / beta, backbone = head + backbone, none = head only
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature(s), relative to the mean teacher distance; several = one task each, e.g. "0.05 0.1 0.2"
+FBMC_TAU_LEARN="${FBMC_TAU_LEARN:-1}"       # 1: tau is learned (initialised to FBMC_TAU), 0: fixed
+FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint); several = one task each, e.g. "0 64 128"
 REG_INPUT="${REG_INPUT:-augmix}"           # reg loss on augmix / clean training images
@@ -103,6 +105,7 @@ python train_augmix.py \
     --lambda_fbmc "$lam" \
     --fbmc_tau "$tau" \
     --fbmc_tau_relative \
+    $( [[ $FBMC_TAU_LEARN == 1 ]] && echo "--fbmc_tau_learnable --fbmc_tau_lr $FBMC_TAU_LR" ) \
     --fbmc_dist "$FBMC_DIST" \
     --fbmc_pca "$pca" \
     --reg_input "$REG_INPUT" \

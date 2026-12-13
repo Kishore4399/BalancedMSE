@@ -105,6 +105,9 @@ parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'
 parser.add_argument('--adapt_lr', type=float, default=None, help='learning rate of the adapted backbone (default: --lr)')
 parser.add_argument('--lambda_fbmc', type=float, default=1.0, help='weight of the FBMC loss')
 parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature')
+parser.add_argument('--fbmc_tau_learnable', action='store_true', default=False,
+                    help='learn tau (initialised to --fbmc_tau, the multiplier with --fbmc_tau_relative) with the loss')
+parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable tau (no decay)')
 parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
                     help='tau = fbmc_tau * mean teacher distance of the batch (squared L2 or L1, see --fbmc_dist)')
 parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
@@ -183,7 +186,8 @@ if args.balanced_metric:
     args.store_name += f'_balanced_metric'
 args.store_name += (f'_augmix2-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
                     + (f'_{args.adapt}-lr{args.adapt_lr}_fbmc{args.lambda_fbmc}-t{args.fbmc_tau}'
-                       + ('rel' if args.fbmc_tau_relative else '') + f'-{args.fbmc_dist}'
+                       + ('rel' if args.fbmc_tau_relative else '')
+                       + (f'-learn{args.fbmc_tau_lr}' if args.fbmc_tau_learnable else '') + f'-{args.fbmc_dist}'
                        + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
                        else '_head-only')
                     + f'_reg-{args.reg_input}' + ('_keephead' if args.keep_head else ''))
@@ -318,7 +322,8 @@ def main():
     print(f'=====> {augmix_setting()}')
     print(f'=====> one stage: head + {args.adapt} (lr {args.lr} / {args.adapt_lr}), {args.epoch} epochs; '
           f'reg loss on {args.reg_input} + {args.lambda_fbmc} x FBMC (tau {args.fbmc_tau}'
-          + (' relative' if args.fbmc_tau_relative else '') + f', {args.fbmc_dist}'
+          + (' relative' if args.fbmc_tau_relative else '')
+          + (f' learnable, lr {args.fbmc_tau_lr}' if args.fbmc_tau_learnable else '') + f', {args.fbmc_dist}'
           + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else '') + ')'
           + (', pretrained head kept' if args.keep_head else ', head re-initialised'))
     # Data
@@ -448,7 +453,10 @@ def main():
                                     batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
                                     pin_memory=True)
             projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)
-        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection).cuda()
+        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection,
+                              learnable=args.fbmc_tau_learnable).cuda()
+        if args.fbmc_tau_learnable:   # constant lr (no 'base_lr' -> no --schedule decay), as noise_sigma
+            optimizer.add_param_group({'params': [fbmc.temperature], 'lr': args.fbmc_tau_lr, 'name': 'fbmc_tau'})
 
     args.best_loss = 1e5
     for epoch in range(args.epoch):
@@ -474,14 +482,18 @@ def main():
             'best_loss': args.best_loss,
             'state_dict': model.state_dict(),
             'optimizer': optimizer.state_dict(),
+            'fbmc_tau': fbmc.tau if fbmc is not None else None,
         }, is_best)
-        print(f"Epoch #{epoch}: Train loss [{train_loss:.4f}] (reg [{reg_avg:.4f}], FBMC [{fbmc_avg:.4f}]); "
+        tau_str = f", tau [{fbmc.tau:.5f}]" if fbmc is not None else ''
+        print(f"Epoch #{epoch}: Train loss [{train_loss:.4f}] (reg [{reg_avg:.4f}], FBMC [{fbmc_avg:.4f}]{tau_str}); "
               f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}], "
               f"bMAE [{mean_L1:.4f}]")
 
         tb_logger.log_value('train_loss', train_loss, epoch)
         tb_logger.log_value('train_reg', reg_avg, epoch)
         tb_logger.log_value('train_fbmc', fbmc_avg, epoch)
+        if fbmc is not None:
+            tb_logger.log_value('fbmc_tau', fbmc.tau, epoch)
         tb_logger.log_value('val_loss_mse', val_loss_mse, epoch)
         tb_logger.log_value('val_loss_l1', val_loss_l1, epoch)
         tb_logger.log_value('val_loss_gmean', val_loss_gmean, epoch)
@@ -606,6 +618,9 @@ def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc)
     if args.bmse:
         noise_var = AverageMeter('Noise Var', ':.5f')
         meters.append(noise_var)
+    if fbmc is not None:
+        tau_meter = AverageMeter('Tau', ':.5f')   # current value (learnable) / fixed value
+        meters.append(tau_meter)
     progress = ProgressMeter(len(train_loader), meters, prefix="Epoch: [{}]".format(epoch))
 
     bn_eval(model)
@@ -636,6 +651,8 @@ def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc)
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        if fbmc is not None:
+            tau_meter.update(fbmc.tau)
 
         batch_time.update(time.time() - end)
         end = time.time()
