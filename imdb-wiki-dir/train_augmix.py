@@ -16,7 +16,6 @@ The head is re-initialised as in train.py (unless --keep_head); head lr --lr, ba
 BN running statistics stay those of the pretrained model throughout (BN layers in eval mode).
 """
 import copy
-import math
 import time
 import argparse
 import logging
@@ -118,10 +117,6 @@ parser.add_argument('--fbmc_pca', type=int, default=0,
                          '(fitted once, cached in the pretrained folder as fbmc_pca_<dataset>.pt); 0: no PCA')
 parser.add_argument('--reg_input', type=str, default='augmix', choices=['augmix', 'clean'],
                     help='regression loss on the AugMix-ed images A(x) or on the clean x (source augmentation only)')
-parser.add_argument('--reinit_trainable', action='store_true', default=False,
-                    help='re-initialise ALL trained parameters before training, as resnet.py: head (nn.Linear default), '
-                         'BN gamma = 1 / beta = 0 (bn, backbone), conv N(0, sqrt(2 / (k*k*out))) (backbone); BN running '
-                         'stats stay pretrained (frozen); the teacher keeps the pretrained weights')
 parser.add_argument('--keep_head', action='store_true', default=False,
                     help='keep the pretrained regressor instead of re-initialising it (train.py re-initialises)')
 
@@ -156,7 +151,6 @@ args.start_epoch, args.best_loss = 0, 1e5
 if args.retrain_fc and args.retrain == 'none':
     args.retrain = 'fc'
 assert args.retrain == 'none' or args.pretrained, '--retrain requires --pretrained'
-assert not (args.reinit_trainable and args.keep_head), '--reinit_trainable re-initialises the head: drop --keep_head'
 assert args.balance != 'subset' or args.subset_per_bin, '--balance subset requires --subset_per_bin'
 assert args.pretrained, 'train_augmix.py adapts / retrains a pretrained model: set --pretrained'
 assert not args.resume, '--resume is not supported by train_augmix.py'
@@ -196,8 +190,7 @@ args.store_name += (f'_augmix2-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth
                        + (f'-learn{args.fbmc_tau_lr}' if args.fbmc_tau_learnable else '') + f'-{args.fbmc_dist}'
                        + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
                        else '_head-only')
-                    + f'_reg-{args.reg_input}' + ('_keephead' if args.keep_head else '')
-                    + ('_reinit' if args.reinit_trainable else ''))
+                    + f'_reg-{args.reg_input}' + ('_keephead' if args.keep_head else ''))
 args.store_name = f"{args.dataset}_{args.model}{args.store_name}_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}"
 
 prepare_folders(args)
@@ -332,8 +325,7 @@ def main():
           + (' relative' if args.fbmc_tau_relative else '')
           + (f' learnable, lr {args.fbmc_tau_lr}' if args.fbmc_tau_learnable else '') + f', {args.fbmc_dist}'
           + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else '') + ')'
-          + (', ALL trainable parameters re-initialised' if args.reinit_trainable else
-             ', pretrained head kept' if args.keep_head else ', head re-initialised'))
+          + (', pretrained head kept' if args.keep_head else ', head re-initialised'))
     # Data
     print('=====> Preparing data...')
     print(f"File (.csv): {args.dataset}.csv")
@@ -442,8 +434,6 @@ def main():
         backbone = [p for n, p in model.module.named_parameters() if not n.startswith('linear.')]
     else:
         backbone = []
-    if args.reinit_trainable:   # teacher was deep-copied above, it keeps the pretrained weights
-        reinit_trainable(model.module, args.adapt)
     for p in head + backbone:
         p.requires_grad = True
     print(f'===> Train the head ({sum(p.numel() for p in head)} params) + {args.adapt} '
@@ -607,28 +597,6 @@ def dump_predictions(loader, model, filename):
     path = os.path.join(args.store_root, args.store_name, filename)
     pd.DataFrame({'y_pred': np.concatenate(preds), 'y_true': np.concatenate(labels)}).to_csv(path, index=False)
     print(f'===> Saved predictions: {path}')
-
-
-@torch.no_grad()
-def reinit_trainable(net, adapt):
-    """Re-initialise the parameters trained in mode `adapt` as at construction (resnet.py): head always; BN gamma = 1,
-    beta = 0 for bn / backbone; conv weights N(0, sqrt(2 / (k*k*out))) for backbone. BN running stats are kept."""
-    net.linear.reset_parameters()
-    n_bn = n_conv = 0
-    for name, m in net.named_modules():
-        if name.startswith('linear'):
-            continue
-        if isinstance(m, nn.BatchNorm2d) and adapt in ('bn', 'backbone'):
-            m.weight.fill_(1)
-            m.bias.zero_()
-            n_bn += 1
-        elif isinstance(m, nn.Conv2d) and adapt == 'backbone':
-            m.weight.normal_(0, math.sqrt(2. / (m.kernel_size[0] * m.kernel_size[1] * m.out_channels)))
-            if m.bias is not None:
-                m.bias.zero_()
-            n_conv += 1
-    print(f'===> Re-initialised: head, {n_bn} BN (gamma = 1, beta = 0), {n_conv} conv layers '
-          f'(BN running stats kept)')
 
 
 def bn_eval(model):
