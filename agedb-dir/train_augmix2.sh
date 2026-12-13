@@ -22,11 +22,14 @@
 #   EXTRA="--keep_head" bash train_augmix2.sh '...'   # any further train_augmix2.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=bmc LAMBDA_FBMC=1.0 FBMC_TAU=0.2 EPOCH=10 \
-#       bash train_augmix2.sh '<run folder glob>'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=l1 LAMBDA_FBMC=100.0 FBMC_TAU=0.2 EPOCH=30 FBMC_PCA=128 EXTRA="--keep_head" \
+#       bash train_augmix2.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026-11-18-18:38:06.445096'
 #   (keep it running after logout: prefix with nohup and append > log/augmix2_local.log 2>&1 &)
 # Do not put such a command (bash train_augmix2.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
+
+CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=l1 LAMBDA_FBMC=100.0 FBMC_TAU=0.2 EPOCH=30 FBMC_PCA=128 EXTRA="--keep_head" \
+      bash train_augmix2.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
@@ -38,7 +41,7 @@ FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal co
 REG_INPUT="${REG_INPUT:-augmix}"           # reg loss on augmix / clean training images
 REG="${REG:-bmc}"                          # bmc / sqrt_inv / l1
 LAMBDA_FBMC="${LAMBDA_FBMC:-1.0}"          # weight of the FBMC loss
-EPOCH="${EPOCH:-10}"                       # epochs (one stage)
+EPOCH="${EPOCH:-30}"                       # epochs (one stage)
 EXTRA="${EXTRA:-}"
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
