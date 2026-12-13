@@ -97,7 +97,7 @@ parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_S
 parser.add_argument('--aug_width', type=int, default=1, help='AugMix: number of chains')
 parser.add_argument('--aug_depth', type=int, default=3, help='AugMix: operations per chain')
 parser.add_argument('--aug_alpha', type=float, default=2., help='AugMix: Dirichlet / Beta parameter')
-parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operation severity')
+parser.add_argument('--aug_severity', type=int, default=3, help='AugMix: operation severity')
 # one stage: backbone adaptation (FBMC) + regression loss
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone', 'none'],
                     help='trained together with the head: BN gamma / beta (bn), every backbone parameter (backbone) '
