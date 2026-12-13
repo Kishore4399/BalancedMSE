@@ -10,7 +10,7 @@
 #SBATCH --output=./log/output/%x_%A_%a.log
 #SBATCH --error=./log/error/%x_%A_%a.log
 
-# train_augmix.py on pretrained checkpoints, one Slurm array task per (checkpoint, mode, tau). Same submission logic as
+# train_augmix.py on pretrained checkpoints, one Slurm array task per (checkpoint, mode, tau, pca). Same submission logic as
 # train.sh. Stage 1: adapt BN gamma / beta (mode bn) or the whole backbone (mode backbone) with the feature-level BMC
 # loss (FBMC) on AugMix-ed images; mode none skips it. Stage 2: train.py --retrain fc (head only, reg loss).
 #
@@ -20,7 +20,7 @@
 #   DRY_RUN=1 bash train_augmix.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train_augmix.sh '...'   # at most 4 tasks running at the same time
 #   MODES="none bn backbone" bash train_augmix.sh '...'   # stage 1 variants (none = plain RRT, the baseline)
-#   FBMC_TAU="0.05 0.1 0.2" bash train_augmix.sh '...'   # several taus: one task per (checkpoint, mode, tau)
+#   FBMC_TAU="0.05 0.1 0.2" FBMC_PCA="0 128" bash train_augmix.sh '...'   # lists: one task per combination
 #   EXTRA="--keep_head" bash train_augmix.sh '...'        # any further train_augmix.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
@@ -41,7 +41,7 @@ RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature(s), relative to the mean teacher distance; several = one task each, e.g. "0.05 0.1 0.2"
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
-FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
+FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint); several = one task each, e.g. "0 64 128"
 FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
 EPOCH="${EPOCH:-10}"                       # stage 2 epochs
 EXTRA="${EXTRA:-}"
@@ -61,8 +61,13 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
         [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
         for ckpt in $pattern/ckpt.best.pth.tar; do
             for mode in $MODES; do
-                taus=$FBMC_TAU; [[ $mode == none ]] && taus=${FBMC_TAU%% *}   # no FBMC in mode none: tau unused, one task
-                for tau in $taus; do echo "$mode $tau $ckpt" >> "$TASK_LIST"; done
+                taus=$FBMC_TAU; lams=-; pcas=$FBMC_PCA
+                if [[ $mode == none ]]; then   # no FBMC in mode none: tau / lambda / pca unused, one task
+                    taus=${taus%% *}; lams=${lams%% *}; pcas=${pcas%% *}
+                fi
+                for tau in $taus; do for lam in $lams; do for pca in $pcas; do
+                    echo "$mode $tau $lam $pca $ckpt" >> "$TASK_LIST"
+                done; done; done
             done
             n=$((n + 1))
         done
@@ -70,8 +75,8 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     done
     N=$(wc -l < "$TASK_LIST")
     (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
-    echo "$N tasks (modes: $MODES, taus: $FBMC_TAU), list: $TASK_LIST"
-    awk '{n=split($3,p,"/"); printf "  %3d  %-8s tau=%-6s %s\n", NR-1, $1, $2, p[n-1]}' "$TASK_LIST"
+    echo "$N tasks (modes: $MODES, taus: $FBMC_TAU, pca: $FBMC_PCA), list: $TASK_LIST"
+    awk '{n=split($5,p,"/"); printf "  %3d  %-8s tau=%-6s pca=%-4s %s\n", NR-1, $1, $2, $4, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
     if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
         for ((i = 0; i < N; i++)); do
@@ -83,9 +88,9 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     exit $?
 fi
 
-# ---------- task mode: one (mode, tau, checkpoint) per array task ----------
-read -r mode tau ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
-echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode tau=$tau ckpt=$ckpt"
+# ---------- task mode: one (mode, tau, pca, checkpoint) per array task ----------
+read -r mode tau lam pca ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode tau=$tau pca=$pca ckpt=$ckpt"
 python train_augmix.py \
     --dataset agedb \
     --data_dir "$DATA_DIR" \
@@ -96,7 +101,7 @@ python train_augmix.py \
     --fbmc_tau "$tau" \
     --fbmc_tau_relative \
     --fbmc_dist "$FBMC_DIST" \
-    --fbmc_pca "$FBMC_PCA" \
+    --fbmc_pca "$pca" \
     --fc_input "$FC_INPUT" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
