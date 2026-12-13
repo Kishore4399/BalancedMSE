@@ -21,7 +21,8 @@
 #   MODES="none bn" REG=sqrt_inv bash train_augmix.sh '...'
 #   FBMC_TAU="0.05 0.1 0.2" LAMBDA_FBMC="1 100" FBMC_PCA="0 128" bash train_augmix.sh '...'   # lists: one task per combination
 #   (FBMC_TAU, LAMBDA_FBMC, FBMC_PCA may all be lists; MODES=none runs once per checkpoint)
-#   EXTRA="--keep_head" bash train_augmix.sh '...'   # any further train_augmix.py options
+#   REINIT=0 EXTRA="--keep_head" bash train_augmix.sh '...'   # start from pretrained, keep its head (--keep_head needs REINIT=0)
+#   REINIT=1 (default): head + BN gamma / beta (bn) or whole backbone (backbone) re-initialised before training
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
 #   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn REG=bmc LAMBDA_FBMC=1.0 FBMC_TAU=0.2 FBMC_TAU_LEARN=1 FBMC_TAU_LR=2e-4 EPOCH=10 \
@@ -35,6 +36,7 @@ DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksi
 MODES="${MODES:-bn}"                 # bn = head + BN gamma / beta, backbone = head + backbone, none = head only
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature(s), relative to the mean teacher distance; several = one task each, e.g. "0.05 0.1 0.2"
+REINIT="${REINIT:-1}"                       # 1: re-initialise all trainable params (head + BN gamma / beta or backbone), 0: start from pretrained
 FBMC_TAU_LEARN="${FBMC_TAU_LEARN:-1}"       # 1: tau is learned (initialised to FBMC_TAU), 0: fixed
 FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
@@ -105,6 +107,7 @@ python train_augmix.py \
     --lambda_fbmc "$lam" \
     --fbmc_tau "$tau" \
     --fbmc_tau_relative \
+    $( [[ $REINIT == 1 ]] && echo "--reinit_trainable" ) \
     $( [[ $FBMC_TAU_LEARN == 1 ]] && echo "--fbmc_tau_learnable --fbmc_tau_lr $FBMC_TAU_LR" ) \
     --fbmc_dist "$FBMC_DIST" \
     --fbmc_pca "$pca" \
