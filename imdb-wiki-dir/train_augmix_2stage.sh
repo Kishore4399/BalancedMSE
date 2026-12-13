@@ -23,7 +23,7 @@
 #   EXTRA="--keep_head" bash train_augmix_2stage.sh '...'        # any further train_augmix_2stage.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_EPOCH=10 FBMC_TAU=0.1 EPOCH=10 \
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_STEPS=1000 STEPS=1000 EVAL_EVERY=50 FBMC_TAU=0.1 \
 #       bash train_augmix_2stage.sh 'imdb_wiki_resnet50_sqrt_inv_reg*' \
 #                            'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
@@ -37,12 +37,15 @@ CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/rank
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
 MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone = whole backbone, none = no adaptation
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
-ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs
+ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs (used only when ADAPT_STEPS=0)
+ADAPT_STEPS="${ADAPT_STEPS:-0}"            # stage 1 training steps; 0: ADAPT_EPOCH epochs of steps
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature, relative to the mean squared teacher distance
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
 FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
-EPOCH="${EPOCH:-10}"                       # stage 2 epochs
+EPOCH="${EPOCH:-10}"                       # stage 2 epochs (used only when STEPS=0)
+STEPS="${STEPS:-0}"                        # stage 2 training steps; 0: EPOCH epochs of steps
+EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection every N steps (both stages); 0: per epoch
 EXTRA="${EXTRA:-}"
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
@@ -89,6 +92,7 @@ python train_augmix_2stage.py \
     --retrain fc \
     --adapt "$mode" \
     --adapt_epoch "$ADAPT_EPOCH" \
+    --adapt_steps "$ADAPT_STEPS" \
     --fbmc_tau "$FBMC_TAU" \
     --fbmc_tau_relative \
     --fbmc_dist "$FBMC_DIST" \
@@ -104,6 +108,8 @@ python train_augmix_2stage.py \
     --optimizer adam \
     --lr 0.0001 \
     --epoch "$EPOCH" \
+    --steps "$STEPS" \
+    --eval_every "$EVAL_EVERY" \
     --batch_size 256 \
     --workers 8 \
     --store_name augmix_rrt \

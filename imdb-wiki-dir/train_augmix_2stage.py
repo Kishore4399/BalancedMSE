@@ -10,11 +10,13 @@ A frozen teacher (the pretrained model, eval mode) maps x to z^c = f0(x), the st
 on the top-K principal components of the teacher's clean training features, fitted once per pretrained checkpoint
 and cached next to it as fbmc_pca_<dataset>.pt). Model
 selection as train.py (val metric, bMAE with --balanced_metric) with the pretrained head on the adapted features;
-the best epoch goes to stage 2 (stage1_ckpt.best.pth.tar, {split}_stage1.csv).
+the best step goes to stage 2 (stage1_ckpt.best.pth.tar, {split}_stage1.csv, test_metrics_stage1.csv).
 Stage 2: exactly train.py --retrain fc on the adapted backbone: the head is re-initialised (unless --keep_head) and
 retrained alone with the train.py criterion (weighted L1 with --reweight, or Balanced MSE with --bmse), on the
 AugMix-ed (--fc_input augmix) or the clean (--fc_input clean, the train.py input) training images, --epoch epochs,
-best epoch by the val metric -> ckpt.best.pth.tar.
+best step by the val metric -> ckpt.best.pth.tar, test_metrics_stage2.csv.
+Both stages run a number of steps (--adapt_steps / --steps, or --adapt_epoch / --epoch epochs of steps), with the
+val evaluation + model selection every --eval_every steps (test_metrics_before.csv: the pretrained model).
 BN running statistics stay those of the pretrained model throughout (BN layers in eval mode).
 """
 import copy
@@ -104,6 +106,13 @@ parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operati
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone', 'none'],
                     help='stage 1 adapts BN gamma / beta (bn), every backbone parameter (backbone) or nothing (none)')
 parser.add_argument('--adapt_epoch', type=int, default=10, help='stage 1 epochs (best epoch by the val metric)')
+parser.add_argument('--adapt_steps', type=int, default=0,
+                    help='stage 1 training steps (> 0 overrides --adapt_epoch; 0: --adapt_epoch epochs of steps)')
+parser.add_argument('--steps', type=int, default=0,
+                    help='stage 2 training steps (> 0 overrides --epoch; 0: --epoch epochs of steps)')
+parser.add_argument('--eval_every', type=int, default=50,
+                    help='evaluation on val + model selection every N training steps, in both stages '
+                         '(and at the last step); 0: once per epoch')
 parser.add_argument('--adapt_lr', type=float, default=None, help='stage 1 learning rate (default: --lr)')
 parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature')
 parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
@@ -188,7 +197,9 @@ args.store_name += (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}
                        + ('rel' if args.fbmc_tau_relative else '') + f'-{args.fbmc_dist}'
                        + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
                        else '_adapt-none')
-                    + f'_fc-{args.fc_input}' + ('_keephead' if args.keep_head else ''))
+                    + f'_fc-{args.fc_input}' + ('_keephead' if args.keep_head else '')
+                    + (f'_steps{args.adapt_steps}-{args.steps}' if args.adapt_steps or args.steps else '')
+                    + f'_eval{args.eval_every}')
 args.store_name = f"{args.dataset}_{args.model}{args.store_name}_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}"
 
 prepare_folders(args)
@@ -400,6 +411,8 @@ def main():
         print(f'===> Pre-trained model loaded: {args.pretrained}')
         for split, loader in dump_loaders.items():
             dump_predictions(loader, model, f'{split}_before.csv')
+        validate(test_loader, model, train_labels=train_labels, prefix='Test (pretrained)')
+        save_test_metrics('before')
         # frozen teacher f0: the pretrained model (eval mode, BN running stats, pretrained head)
         teacher = nn.DataParallel(WithFeatures(copy.deepcopy(model.module))).cuda().eval()
         for p in teacher.parameters():
@@ -448,8 +461,15 @@ def main():
             projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)
         fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection).cuda()
         args.best_loss = 1e5
-        for epoch in range(args.adapt_epoch):
-            train_loss = train_adapt(train_loader, model, teacher, optimizer, epoch, fbmc)
+        total = args.adapt_steps if args.adapt_steps > 0 else args.adapt_epoch * len(train_loader)
+        every = args.eval_every if args.eval_every > 0 else len(train_loader)
+        print(f'===> Stage 1: {total} steps ({total / len(train_loader):.2f} epochs of {len(train_loader)} steps), '
+              f'evaluation + model selection every {every} steps')
+        batches, step = cycle(train_loader), 0
+        while step < total:
+            n = min(every, total - step)
+            train_loss = train_adapt(batches, n, model, teacher, optimizer, step, total, fbmc)
+            step += n
             # model selection as train.py, with the pretrained head on the adapted features
             val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
                                                                                     train_labels=train_labels)
@@ -457,24 +477,29 @@ def main():
             if args.balanced_metric:
                 loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
             is_best = loss_metric < args.best_loss
-            if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
+            if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep the last step
                 is_best = True
             args.best_loss = min(loss_metric, args.best_loss)
-            save_checkpoint(args, {'epoch': epoch + 1, 'model': args.model, 'best_loss': args.best_loss,
-                                   'state_dict': model.state_dict(), 'optimizer': optimizer.state_dict()},
+            save_checkpoint(args, {'step': step, 'epoch': step / len(train_loader), 'model': args.model,
+                                   'best_loss': args.best_loss, 'state_dict': model.state_dict(),
+                                   'optimizer': optimizer.state_dict()},
                             is_best, prefix='stage1_')
-            print(f"[stage 1] Epoch #{epoch}: FBMC [{train_loss:.4f}]; val (pretrained head): "
-                  f"L1 [{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]; best {args.best_loss:.4f}")
-            tb_logger.log_value('stage1_fbmc', train_loss, epoch)
-            tb_logger.log_value('stage1_val_l1', val_loss_l1, epoch)
-            tb_logger.log_value('stage1_val_bmae', mean_L1, epoch)
+            print(f"[stage 1] step {step}/{total}: FBMC [{train_loss:.4f}]; val (pretrained head): "
+                  f"L1 [{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}; "
+                  f"best {args.best_loss:.4f}")
+            tb_logger.log_value('stage1_fbmc', train_loss, step)
+            tb_logger.log_value('stage1_val_l1', val_loss_l1, step)
+            tb_logger.log_value('stage1_val_bmae', mean_L1, step)
         for p in params:
             p.requires_grad = False
         stage1 = torch.load(f"{args.store_root}/{args.store_name}/stage1_ckpt.best.pth.tar")
         model.load_state_dict(stage1['state_dict'])
-        print(f"===> Stage 1 done: best epoch {stage1['epoch']}, best val loss {stage1['best_loss']:.4f}")
+        print(f"===> Stage 1 done: best step {stage1['step']}, best val loss {stage1['best_loss']:.4f}")
         for split, loader in dump_loaders.items():
             dump_predictions(loader, model, f'{split}_stage1.csv')
+        print("Test stage-1 best model (pretrained head) on testset...")
+        validate(test_loader, model, train_labels=train_labels, prefix='Test (stage 1)')
+        save_test_metrics('stage1', step=stage1['step'])
 
     # ---------- stage 2: train.py --retrain fc on the (adapted) backbone ----------
     if not args.keep_head:   # as train.py: the regressor is re-initialised
@@ -488,9 +513,16 @@ def main():
     if args.bmse and not args.fix_noise_sigma:
         optimizer.add_param_group({'params': criterion.noise_sigma, 'lr': args.sigma_lr, 'name': 'noise_sigma'})
     args.best_loss = 1e5
-    for epoch in range(args.epoch):
-        adjust_learning_rate(optimizer, epoch, args)
-        train_loss = train_fc(fc_loader, model, optimizer, epoch, criterion)
+    total = args.steps if args.steps > 0 else args.epoch * len(fc_loader)
+    every = args.eval_every if args.eval_every > 0 else len(fc_loader)
+    print(f'===> Stage 2: {total} steps ({total / len(fc_loader):.2f} epochs of {len(fc_loader)} steps), '
+          f'evaluation + model selection every {every} steps')
+    batches, step = cycle(fc_loader), 0
+    while step < total:
+        n = min(every, total - step)
+        adjust_learning_rate(optimizer, step // len(fc_loader), args)   # --schedule in epochs, as train.py
+        train_loss = train_fc(batches, n, model, optimizer, step, total, criterion)
+        step += n
         val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
                                                                                 train_labels=train_labels)
 
@@ -498,33 +530,37 @@ def main():
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
         is_best = loss_metric < args.best_loss
-        if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
+        if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep the last step
             is_best = True
         args.best_loss = min(loss_metric, args.best_loss)
         print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
         save_checkpoint(args, {
-            'epoch': epoch + 1,
+            'step': step,
+            'epoch': step / len(fc_loader),
             'model': args.model,
             'best_loss': args.best_loss,
             'state_dict': model.state_dict(),
             'optimizer': optimizer.state_dict(),
         }, is_best)
-        print(f"[stage 2] Epoch #{epoch}: Train loss [{train_loss:.4f}]; "
-              f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}]")
+        print(f"[stage 2] step {step}/{total}: Train loss [{train_loss:.4f}]; "
+              f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}], "
+              f"bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}")
 
-        tb_logger.log_value('train_loss', train_loss, epoch)
-        tb_logger.log_value('val_loss_mse', val_loss_mse, epoch)
-        tb_logger.log_value('val_loss_l1', val_loss_l1, epoch)
-        tb_logger.log_value('val_loss_gmean', val_loss_gmean, epoch)
+        tb_logger.log_value('train_loss', train_loss, step)
+        tb_logger.log_value('val_loss_mse', val_loss_mse, step)
+        tb_logger.log_value('val_loss_l1', val_loss_l1, step)
+        tb_logger.log_value('val_loss_gmean', val_loss_gmean, step)
+        tb_logger.log_value('val_bmae', mean_L1, step)
 
     # test with best checkpoint
     print("=" * 120)
     print("Test best model on testset...")
     checkpoint = torch.load(f"{args.store_root}/{args.store_name}/ckpt.best.pth.tar")
     model.load_state_dict(checkpoint['state_dict'])
-    print(f"Loaded best model, epoch {checkpoint['epoch']}, best val loss {checkpoint['best_loss']:.4f}")
+    print(f"Loaded best model, step {checkpoint['step']}, best val loss {checkpoint['best_loss']:.4f}")
     test_loss_mse, test_loss_l1, test_loss_gmean, mean_MSE, mean_L1 = validate(test_loader, model,
                                                                                train_labels=train_labels, prefix='Test')
+    save_test_metrics('stage2', step=checkpoint['step'])
     print(
         f"Test loss: bMSE [{mean_MSE:.4f}], bMAE [{mean_L1:.4f}], MSE [{test_loss_mse:.4f}], L1 [{test_loss_l1:.4f}], G-Mean [{test_loss_gmean:.4f}]\nDone")
     if True:
@@ -625,17 +661,25 @@ def bn_eval(model):
             m.eval()
 
 
-def train_adapt(train_loader, model, teacher, optimizer, epoch, fbmc):
-    """Stage 1: FBMC between the student features of A(x) and the frozen teacher features of x."""
+def cycle(loader):
+    """Endless batches: a new pass over the loader (new shuffle) whenever one ends."""
+    while True:
+        for batch in loader:
+            yield batch
+
+
+def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, fbmc):
+    """Stage 1, n_steps steps: FBMC between the student features of A(x) and the frozen teacher features of x."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
     losses = AverageMeter('Loss (FBMC)', ':.4f')
-    progress = ProgressMeter(len(train_loader), [batch_time, data_time, losses],
-                             prefix="Adapt epoch: [{}]".format(epoch))
+    progress = ProgressMeter(n_steps, [batch_time, data_time, losses],
+                             prefix=f"Adapt steps {step0}-{step0 + n_steps}/{total}: ")
     bn_eval(model)
     student = nn.DataParallel(WithFeatures(model.module))   # shares the parameters of model
     end = time.time()
-    for idx, (inputs, inputs_aug, _, _) in enumerate(train_loader):
+    for idx in range(n_steps):
+        inputs, inputs_aug, _, _ = next(batches)
         data_time.update(time.time() - end)
         inputs, inputs_aug = inputs.cuda(non_blocking=True), inputs_aug.cuda(non_blocking=True)
         with torch.no_grad():
@@ -656,8 +700,9 @@ def train_adapt(train_loader, model, teacher, optimizer, epoch, fbmc):
     return losses.avg
 
 
-def train_fc(train_loader, model, optimizer, epoch, criterion):
-    """Stage 2: train.py's train() for --retrain fc; with --fc_input augmix the inputs are the AugMix-ed images."""
+def train_fc(batches, n_steps, model, optimizer, step0, total, criterion):
+    """Stage 2, n_steps steps of train.py's train() for --retrain fc; with --fc_input augmix the inputs are the
+    AugMix-ed images."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
     if args.bmse:
@@ -665,23 +710,24 @@ def train_fc(train_loader, model, optimizer, epoch, criterion):
     else:
         losses = AverageMeter(f'Loss ({args.loss.upper()})', ':.3f')
     progress = ProgressMeter(
-        len(train_loader),
+        n_steps,
         [batch_time, data_time, losses],
-        prefix="Epoch: [{}]".format(epoch)
+        prefix=f"Steps {step0}-{step0 + n_steps}/{total}: "
     )
 
     if args.bmse:
         noise_var = AverageMeter('Noise Var', ':.5f')
         l2 = AverageMeter('L2', ':.5f')
         progress = ProgressMeter(
-            len(train_loader),
+            n_steps,
             [batch_time, data_time, losses, noise_var, l2],
-            prefix="Epoch: [{}]".format(epoch)
+            prefix=f"Steps {step0}-{step0 + n_steps}/{total}: "
         )
 
     bn_eval(model)
     end = time.time()
-    for idx, batch in enumerate(train_loader):
+    for idx in range(n_steps):
+        batch = next(batches)
         data_time.update(time.time() - end)
         if len(batch) == 4:   # IMDBWIKIAugMix: (x, A(x), y, w) -> train on A(x)
             _, inputs, targets, weights = batch
@@ -774,7 +820,23 @@ def validate(val_loader, model, train_labels=None, prefix='Val'):
               f"bMAE {shot_dict_balanced['median']['l1']:.3f}\tG-Mean {shot_dict_balanced['median']['gmean']:.3f}")
         print(f" * Low: bMSE {shot_dict_balanced['low']['mse']:.3f}\t"
               f"bMAE {shot_dict_balanced['low']['l1']:.3f}\tG-Mean {shot_dict_balanced['low']['gmean']:.3f}")
+    validate.last = {'mse': losses_mse.avg, 'l1': losses_l1.avg, 'gmean': loss_gmean, 'bmse': mean_MSE,
+                     'bmae': mean_L1}
+    for shot in ('many', 'median', 'low'):
+        validate.last.update({f'{shot}_mse': shot_dict[shot]['mse'], f'{shot}_l1': shot_dict[shot]['l1'],
+                              f'{shot}_gmean': shot_dict[shot]['gmean'],
+                              f'{shot}_bmse': shot_dict_balanced[shot]['mse'],
+                              f'{shot}_bmae': shot_dict_balanced[shot]['l1'],
+                              f'{shot}_bgmean': shot_dict_balanced[shot]['gmean']})
     return losses_mse.avg, losses_l1.avg, loss_gmean, mean_MSE, mean_L1
+
+
+def save_test_metrics(stage, step=None):
+    """Metrics of the last validate() call (on the test set) -> test_metrics_<stage>.csv (one row)."""
+    row = {'stage': stage, 'step': step, **validate.last}
+    path = os.path.join(args.store_root, args.store_name, f'test_metrics_{stage}.csv')
+    pd.DataFrame([row]).to_csv(path, index=False)
+    print(f'===> Saved test metrics ({stage}): {path}')
 
 
 def balanced_metrics(preds, labels):
