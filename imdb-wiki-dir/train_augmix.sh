@@ -35,6 +35,7 @@ DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksi
 MODES="${MODES:-bn}"                 # bn = head + BN gamma / beta, backbone = head + backbone, none = head only
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature(s), relative to the mean teacher distance; several = one task each, e.g. "0.05 0.1 0.2"
+SELECT_EVERY="${SELECT_EVERY:-50}"         # model selection (val + checkpoint) every N steps (+ every epoch end); 0: per epoch only
 FBMC_TAU_LEARN="${FBMC_TAU_LEARN:-1}"       # 1: tau is learned (initialised to FBMC_TAU), 0: fixed
 FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
@@ -109,6 +110,7 @@ python train_augmix.py \
     --fbmc_dist "$FBMC_DIST" \
     --fbmc_pca "$pca" \
     --reg_input "$REG_INPUT" \
+    --select_every "$SELECT_EVERY" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     --loss l1 \

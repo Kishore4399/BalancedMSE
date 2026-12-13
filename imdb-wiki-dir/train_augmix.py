@@ -117,6 +117,9 @@ parser.add_argument('--fbmc_pca', type=int, default=0,
                          '(fitted once, cached in the pretrained folder as fbmc_pca_<dataset>.pt); 0: no PCA')
 parser.add_argument('--reg_input', type=str, default='augmix', choices=['augmix', 'clean'],
                     help='regression loss on the AugMix-ed images A(x) or on the clean x (source augmentation only)')
+parser.add_argument('--select_every', type=int, default=0,
+                    help='> 0: model selection (val + checkpoint) every N training steps, besides every epoch end; '
+                         '0: only at the end of every epoch')
 parser.add_argument('--keep_head', action='store_true', default=False,
                     help='keep the pretrained regressor instead of re-initialising it (train.py re-initialises)')
 
@@ -190,7 +193,8 @@ args.store_name += (f'_augmix2-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth
                        + (f'-learn{args.fbmc_tau_lr}' if args.fbmc_tau_learnable else '') + f'-{args.fbmc_dist}'
                        + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
                        else '_head-only')
-                    + f'_reg-{args.reg_input}' + ('_keephead' if args.keep_head else ''))
+                    + f'_reg-{args.reg_input}' + ('_keephead' if args.keep_head else '')
+                    + (f'_sel{args.select_every}' if args.select_every > 0 else ''))
 args.store_name = f"{args.dataset}_{args.model}{args.store_name}_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}"
 
 prepare_folders(args)
@@ -459,15 +463,12 @@ def main():
             optimizer.add_param_group({'params': [fbmc.temperature], 'lr': args.fbmc_tau_lr, 'name': 'fbmc_tau'})
 
     args.best_loss = 1e5
-    for epoch in range(args.epoch):
-        decay = 0.1 ** sum(epoch >= m for m in args.schedule)
-        for g in optimizer.param_groups:   # --schedule decay of every group from its own lr (not noise_sigma)
-            if 'base_lr' in g:
-                g['lr'] = g['base_lr'] * decay
-        train_loss, reg_avg, fbmc_avg = train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc)
+    args.global_step = 0
+
+    def select(epoch, where):
+        """Model selection: val metrics, checkpoint, best checkpoint if the val metric improved."""
         val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
                                                                                 train_labels=train_labels)
-
         loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
@@ -475,15 +476,30 @@ def main():
         if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
             is_best = True
         args.best_loss = min(loss_metric, args.best_loss)
-        print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
+        print(f"[{where}] step {args.global_step}: val bMAE [{mean_L1:.4f}], L1 [{val_loss_l1:.4f}]"
+              + (" *best*" if is_best else '')
+              + f"; Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
         save_checkpoint(args, {
             'epoch': epoch + 1,
+            'step': args.global_step,
             'model': args.model,
             'best_loss': args.best_loss,
             'state_dict': model.state_dict(),
             'optimizer': optimizer.state_dict(),
             'fbmc_tau': fbmc.tau if fbmc is not None else None,
         }, is_best)
+        tb_logger.log_value('val_bmae_step', mean_L1, args.global_step)
+        tb_logger.log_value('val_l1_step', val_loss_l1, args.global_step)
+        return val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1
+
+    for epoch in range(args.epoch):
+        decay = 0.1 ** sum(epoch >= m for m in args.schedule)
+        for g in optimizer.param_groups:   # --schedule decay of every group from its own lr (not noise_sigma)
+            if 'base_lr' in g:
+                g['lr'] = g['base_lr'] * decay
+        train_loss, reg_avg, fbmc_avg = train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc,
+                                                    select=select)
+        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = select(epoch, f'epoch {epoch} end')
         tau_str = f", tau [{fbmc.tau:.5f}]" if fbmc is not None else ''
         print(f"Epoch #{epoch}: Train loss [{train_loss:.4f}] (reg [{reg_avg:.4f}], FBMC [{fbmc_avg:.4f}]{tau_str}); "
               f"Val loss: MSE [{val_loss_mse:.4f}], L1 [{val_loss_l1:.4f}], G-Mean [{val_loss_gmean:.4f}], "
@@ -504,7 +520,8 @@ def main():
     print("Test best model on testset...")
     checkpoint = torch.load(f"{args.store_root}/{args.store_name}/ckpt.best.pth.tar")
     model.load_state_dict(checkpoint['state_dict'])
-    print(f"Loaded best model, epoch {checkpoint['epoch']}, best val loss {checkpoint['best_loss']:.4f}")
+    print(f"Loaded best model, epoch {checkpoint['epoch']}, step {checkpoint.get('step')}, "
+          f"best val loss {checkpoint['best_loss']:.4f}")
     test_loss_mse, test_loss_l1, test_loss_gmean, mean_MSE, mean_L1 = validate(test_loader, model,
                                                                                train_labels=train_labels, prefix='Test')
     print(
@@ -607,7 +624,7 @@ def bn_eval(model):
             m.eval()
 
 
-def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc):
+def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc, select=None):
     """One stage: reg loss (train.py criterion) on A(x) (or x) + lambda_fbmc * FBMC(f(A(x)), f0(x))."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
@@ -653,11 +670,17 @@ def train_joint(train_loader, model, teacher, optimizer, epoch, criterion, fbmc)
         optimizer.step()
         if fbmc is not None:
             tau_meter.update(fbmc.tau)
+        args.global_step += 1
 
         batch_time.update(time.time() - end)
         end = time.time()
         if idx % args.print_freq == 0:
             progress.display(idx)
+        if select is not None and args.select_every > 0 and args.global_step % args.select_every == 0 \
+                and idx + 1 < len(train_loader):   # the epoch end is selected anyway
+            select(epoch, f'epoch {epoch} iter {idx + 1}/{len(train_loader)}')
+            bn_eval(model)   # validate() put the model in eval mode
+            end = time.time()
 
     return losses.avg, reg_losses.avg, fbmc_losses.avg
 
