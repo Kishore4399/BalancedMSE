@@ -543,6 +543,7 @@ def main():
             print(f"===> Saved {plot_bias(os.path.join(args.store_root, args.store_name), train_labels)}")
         except Exception as e:
             print(f"===> plot_bias failed: {e}")
+    print_test_comparison()
 
 
 @torch.no_grad()
@@ -799,6 +800,43 @@ def save_test_metrics(stage, **extra):
     path = os.path.join(args.store_root, args.store_name, f'test_metrics_{stage}.csv')
     pd.DataFrame([row]).to_csv(path, index=False)
     print(f'===> Saved test metrics ({stage}): {path}')
+    TEST_ROWS.append(row)
+
+
+TEST_ROWS = []   # one row per save_test_metrics() call: before / stage1 / stage2
+COMPARE_COLS = [('mse', 'MSE'), ('l1', 'MAE'), ('gmean', 'G-Mean'),
+                ('many_l1', 'Many MAE'), ('median_l1', 'Med MAE'), ('low_l1', 'Few MAE'),
+                ('bmse', 'bMSE'), ('bmae', 'bMAE'),
+                ('many_bmae', 'Many bMAE'), ('median_bmae', 'Med bMAE'), ('low_bmae', 'Few bMAE')]
+
+
+def print_test_comparison():
+    """Test metrics of the pretrained model / stage-1 best (pretrained head) / stage-2 best side by side, with the
+    differences stage 2 - stage 1 and stage 2 - pretrained -> printed and saved as test_metrics_compare.csv."""
+    if not TEST_ROWS:
+        return
+    table = pd.DataFrame([{name: r[key] for key, name in COMPARE_COLS} for r in TEST_ROWS],
+                         index=[{'before': 'pretrained', 'stage1': 'stage 1 (pretrained head)',
+                                 'stage2': 'stage 2 (final)'}.get(r['stage'], r['stage']) for r in TEST_ROWS])
+    stages = {r['stage']: name for r, name in zip(TEST_ROWS, table.index)}
+    if 'stage2' in stages:
+        for ref in ('stage1', 'before'):
+            if ref in stages:
+                table.loc[f"diff: stage 2 - {'stage 1' if ref == 'stage1' else 'pretrained'}"] = \
+                    table.loc[stages['stage2']] - table.loc[stages[ref]]
+    extra = ', '.join(f"{r['stage']}: " + ', '.join(f'{k} {r[k]:.5g}' if isinstance(r[k], float) else f'{k} {r[k]}'
+                                                     for k in ('step', 'epoch', 'fbmc_tau') if k in r)
+                      for r in TEST_ROWS if any(k in r for k in ('step', 'epoch', 'fbmc_tau')))
+    print('=' * 120)
+    print('Test results: pretrained vs stage 1 vs stage 2 (lower is better; diff < 0 = stage 2 better)')
+    with pd.option_context('display.width', 200, 'display.max_columns', None):
+        print(table.to_string(float_format=lambda v: f'{v:.3f}'))
+    if extra:
+        print(f'({extra})')
+    path = os.path.join(args.store_root, args.store_name, 'test_metrics_compare.csv')
+    table.to_csv(path, index_label='model')
+    print(f'===> Saved {path}')
+    print('=' * 120)
 
 
 def balanced_metrics(preds, labels):
