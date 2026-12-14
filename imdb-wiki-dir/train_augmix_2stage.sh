@@ -14,8 +14,8 @@
 # train.sh. Stage 1: adapt BN gamma / beta (mode bn) or the whole backbone (mode backbone) with the feature-level BMC
 # loss (FBMC) on AugMix-ed images, ADAPT_STEPS steps, val + model selection every EVAL_EVERY steps; mode none skips
 # it. Stage 2: train.py --retrain fc: the re-initialised head alone, Balanced MSE (BMC) on the AugMix-ed images, EPOCH
-# epochs, val + model selection per epoch. Uniformly random minibatches; FBMC uses the squared L2 distance and its
-# tau is learned (FBMC_TAU = initial value, FBMC_TAU_LR its lr; FIX_FBMC_TAU=1 keeps it fixed).
+# epochs, val + model selection per epoch. Uniformly random minibatches; FBMC uses the squared L2 (FBMC_DIST=l2) or
+# the L1 (FBMC_DIST=l1) distance and its tau is learned (FBMC_TAU = initial value, FBMC_TAU_LR its lr; FIX_FBMC_TAU=1 keeps it fixed).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
 #   bash train_augmix_2stage.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
@@ -45,6 +45,7 @@ EVAL_EVERY="${EVAL_EVERY:-50}"             # stage 1: val evaluation + model sel
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature (initial value), relative to the mean squared teacher distance
 FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
 FIX_FBMC_TAU="${FIX_FBMC_TAU:-0}"          # 1: tau fixed at FBMC_TAU
+FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
 EPOCH="${EPOCH:-30}"                       # stage 2 epochs (val + model selection per epoch)
 EXTRA="${EXTRA:-}"
@@ -97,6 +98,7 @@ python train_augmix_2stage.py \
     --fbmc_tau_relative \
     --fbmc_tau_lr "$FBMC_TAU_LR" \
     $( [[ $FIX_FBMC_TAU == 1 ]] && echo --fix_fbmc_tau ) \
+    --fbmc_dist "$FBMC_DIST" \
     --fbmc_pca "$FBMC_PCA" \
     --retrain_split "$RETRAIN_SPLIT" \
     --loss l1 \

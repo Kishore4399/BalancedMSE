@@ -5,8 +5,8 @@ feature-level BMC loss alone, --adapt_steps steps at --adapt_lr, the regression 
 gets the source augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is AugMix-ed -> A(x).
 A frozen teacher (the pretrained model, eval mode) maps x to z^c = f0(x), the student maps A(x) to z^a = f(A(x)):
     L_FBMC = -1/N sum_i log [ exp(-|z_i^a - z_i^c|^2 / tau) / sum_j exp(-|z_i^a - z_j^c|^2 / tau) ]
-(squared Euclidean distance; tau = --fbmc_tau, or --fbmc_tau * mean squared teacher distance of the batch with
---fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr, as noise_sigma of Balanced MSE, unless
+(squared Euclidean distance, or the L1 distance with --fbmc_dist l1; tau = --fbmc_tau, or --fbmc_tau * mean teacher
+distance of the batch with --fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr, as noise_sigma of Balanced MSE, unless
 --fix_fbmc_tau; --fbmc_pca K: distances between the projections on the top-K principal components of the teacher's
 clean training features, fitted once per pretrained checkpoint and cached next to it as fbmc_pca_<dataset>.pt).
 Val evaluation + model selection every --eval_every steps as train.py (val metric, bMAE with --balanced_metric) with
@@ -107,7 +107,9 @@ parser.add_argument('--eval_every', type=int, default=50,
 parser.add_argument('--adapt_lr', type=float, default=None, help='stage 1 learning rate (default: --lr)')
 parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature (initial value when learned)')
 parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
-                    help='tau = fbmc_tau * mean squared teacher distance of the batch')
+                    help='tau = fbmc_tau * mean teacher distance of the batch (squared L2 or L1, see --fbmc_dist)')
+parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
+                    help='FBMC distance: squared Euclidean (l2, the BMC kernel) or L1')
 parser.add_argument('--fix_fbmc_tau', action='store_true', default=False,
                     help='keep tau fixed (default: learned with the loss, as noise_sigma of Balanced MSE)')
 parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable tau')
@@ -179,7 +181,7 @@ if args.balanced_metric:
 args.store_name += (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
                     + (f'_adapt-{args.adapt}{args.adapt_steps}st-eval{args.eval_every}-lr{args.adapt_lr}'
                        + f'-fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
-                       + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}')
+                       + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
                        + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '') if args.adapt != 'none'
                        else '_adapt-none')
                     + '_fc-augmix')
@@ -314,7 +316,8 @@ def main():
     print(f'=====> {augmix_setting()}')
     print(f'=====> stage 1: adapt={args.adapt}, {args.adapt_steps} steps (val every {args.eval_every}), '
           f'lr {args.adapt_lr}, FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
-          + (', fixed' if args.fix_fbmc_tau else f', learned (lr {args.fbmc_tau_lr})') + ', squared L2'
+          + (', fixed' if args.fix_fbmc_tau else f', learned (lr {args.fbmc_tau_lr})')
+          + (', squared L2' if args.fbmc_dist == 'l2' else ', L1')
           + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else ''))
     print(f'=====> stage 2: head only (re-initialised), AugMix input, {args.epoch} epochs, lr {args.lr}')
     # Data
@@ -424,7 +427,7 @@ def main():
                                     batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
                                     pin_memory=True)
             projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)
-        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, 'l2', projection,
+        fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection,
                               learnable=not args.fix_fbmc_tau).cuda()
         optimizer = make_optimizer(params, args.adapt_lr)
         if not args.fix_fbmc_tau:   # as noise_sigma of Balanced MSE: own lr
