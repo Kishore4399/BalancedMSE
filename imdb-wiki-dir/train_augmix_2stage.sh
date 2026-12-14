@@ -30,20 +30,20 @@
 # Do not put such a command (bash train_augmix_2stage.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_EPOCH=10 FBMC_TAU=0.2 EPOCH=30 \
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn FBMC_TAU=0.2 EPOCH=30 ADAPT_STEPS=1000 \
 #       bash train_augmix_2stage.sh 'imdb_wiki_resnet50_sqrt_inv_reg*' 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
 MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone = whole backbone, none = no adaptation
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
-ADAPT_EPOCH="${ADAPT_EPOCH:-10}"           # stage 1 epochs (used only when ADAPT_STEPS=0)
-ADAPT_STEPS="${ADAPT_STEPS:-0}"            # stage 1 training steps; 0: ADAPT_EPOCH epochs of steps
+ADAPT_EPOCH="${ADAPT_EPOCH:-0}"           # stage 1 epochs (used only when ADAPT_STEPS=0)
+ADAPT_STEPS="${ADAPT_STEPS:-2000}"            # stage 1 training steps; 0: ADAPT_EPOCH epochs of steps
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature, relative to the mean squared teacher distance
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
 FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
-EPOCH="${EPOCH:-10}"                       # stage 2 epochs (used only when STEPS=0)
+EPOCH="${EPOCH:-30}"                       # stage 2 epochs (used only when STEPS=0)
 STEPS="${STEPS:-0}"                        # stage 2 training steps; 0: EPOCH epochs of steps
 EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection every N steps (both stages); 0: per epoch
 EXTRA="${EXTRA:-}"
