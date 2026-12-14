@@ -12,7 +12,10 @@
 
 # train_augmix_2stage.py on pretrained checkpoints, one Slurm array task per (checkpoint, mode). Same submission logic as
 # train.sh. Stage 1: adapt BN gamma / beta (mode bn) or the whole backbone (mode backbone) with the feature-level BMC
-# loss (FBMC) on AugMix-ed images; mode none skips it. Stage 2: train.py --retrain fc (head only, reg loss).
+# loss (FBMC) on AugMix-ed images, ADAPT_STEPS steps, val + model selection every EVAL_EVERY steps; mode none skips
+# it. Stage 2: train.py --retrain fc: the re-initialised head alone, Balanced MSE (BMC) on the AugMix-ed images, EPOCH
+# epochs, val + model selection per epoch. Uniformly random minibatches; FBMC uses the squared L2 distance and its
+# tau is learned (FBMC_TAU = initial value, FBMC_TAU_LR its lr; FIX_FBMC_TAU=1 keeps it fixed).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
 #   bash train_augmix_2stage.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
@@ -20,10 +23,10 @@
 #   DRY_RUN=1 bash train_augmix_2stage.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train_augmix_2stage.sh '...'   # at most 4 tasks running at the same time
 #   MODES="none bn backbone" bash train_augmix_2stage.sh '...'   # stage 1 variants (none = plain RRT, the baseline)
-#   EXTRA="--keep_head" bash train_augmix_2stage.sh '...'        # any further train_augmix_2stage.py options
+#   EXTRA="--fbmc_pca 128" bash train_augmix_2stage.sh '...'     # any further train_augmix_2stage.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_STEPS=1000 STEPS=1000 EVAL_EVERY=50 FBMC_TAU=0.1 \
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn ADAPT_STEPS=2000 EVAL_EVERY=50 FBMC_TAU=0.1 EPOCH=30 \
 #       bash train_augmix_2stage.sh 'imdb_wiki_resnet50_sqrt_inv_reg*' \
 #                            'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
@@ -37,17 +40,14 @@ CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/rank
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
 MODES="${MODES:-bn}"                 # stage 1: bn = BN gamma / beta, backbone = whole backbone, none = no adaptation
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # train / val / calib
-ADAPT_EPOCH="${ADAPT_EPOCH:-0}"           # stage 1 epochs (used only when ADAPT_STEPS=0)
-ADAPT_STEPS="${ADAPT_STEPS:-2000}"            # stage 1 training steps; 0: ADAPT_EPOCH epochs of steps
-FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature, relative to the mean squared teacher distance
-FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
+ADAPT_STEPS="${ADAPT_STEPS:-2000}"         # stage 1 training steps
+EVAL_EVERY="${EVAL_EVERY:-50}"             # stage 1: val evaluation + model selection every N steps
+FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature (initial value), relative to the mean squared teacher distance
+FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
+FIX_FBMC_TAU="${FIX_FBMC_TAU:-0}"          # 1: tau fixed at FBMC_TAU
 FBMC_PCA="${FBMC_PCA:-0}"                  # > 0: FBMC on the top-K principal components (cached per checkpoint)
-FC_INPUT="${FC_INPUT:-augmix}"             # stage 2 trains the head on augmix / clean training images
-EPOCH="${EPOCH:-30}"                       # stage 2 epochs (used only when STEPS=0)
-STEPS="${STEPS:-0}"                        # stage 2 training steps; 0: EPOCH epochs of steps
-EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection every N steps (both stages); 0: per epoch
+EPOCH="${EPOCH:-30}"                       # stage 2 epochs (val + model selection per epoch)
 EXTRA="${EXTRA:-}"
-BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
 if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
@@ -91,15 +91,14 @@ python train_augmix_2stage.py \
     --pretrained "$ckpt" \
     --retrain fc \
     --adapt "$mode" \
-    --adapt_epoch "$ADAPT_EPOCH" \
     --adapt_steps "$ADAPT_STEPS" \
+    --eval_every "$EVAL_EVERY" \
     --fbmc_tau "$FBMC_TAU" \
     --fbmc_tau_relative \
-    --fbmc_dist "$FBMC_DIST" \
+    --fbmc_tau_lr "$FBMC_TAU_LR" \
+    $( [[ $FIX_FBMC_TAU == 1 ]] && echo --fix_fbmc_tau ) \
     --fbmc_pca "$FBMC_PCA" \
-    --fc_input "$FC_INPUT" \
     --retrain_split "$RETRAIN_SPLIT" \
-    --balance "$BALANCE" \
     --loss l1 \
     --bmse \
     --imp bmc \
@@ -108,8 +107,6 @@ python train_augmix_2stage.py \
     --optimizer adam \
     --lr 0.0001 \
     --epoch "$EPOCH" \
-    --steps "$STEPS" \
-    --eval_every "$EVAL_EVERY" \
     --batch_size 256 \
     --workers 8 \
     --store_name augmix_rrt \
