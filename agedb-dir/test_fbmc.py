@@ -105,14 +105,19 @@ def test_l1_clean_feature_is_stationary():
 
 
 def test_learnable_tau():
+    """learnable: tau = exp(log_temperature); same loss as a fixed tau at init; d L / d log tau = tau * d L / d tau."""
     za, zc = data()
     fixed = FeatureBMCLoss(0.3, relative=True).double()
     learn = FeatureBMCLoss(0.3, relative=True, learnable=True).double()
     assert torch.allclose(fixed(za, zc), learn(za, zc))
-    za2 = za.clone().requires_grad_(True)
-    learn(za2, zc).backward()
-    assert learn.temperature.grad is not None and torch.isfinite(learn.temperature.grad)
-    assert abs(learn.tau - 0.3) < 1e-9 and learn.temperature in list(learn.parameters())
+    assert abs(learn.tau - 0.3) < 1e-9 and learn.log_temperature in list(learn.parameters())
+    learn(za.clone().requires_grad_(True), zc).backward()
+    g_log = learn.log_temperature.grad.item()
+    t = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
+    plain = FeatureBMCLoss(1.0, relative=True).double()
+    plain.temperature = t
+    plain(za, zc).backward()
+    assert abs(g_log - 0.3 * t.grad.item()) < 1e-9
     with torch.no_grad():
-        learn.temperature.fill_(-1.0)
-    assert learn.tau == learn.min_temperature and torch.isfinite(learn(za, zc))
+        learn.log_temperature.fill_(-20.0)   # tiny tau: still positive and finite
+    assert learn.tau > 0 and torch.isfinite(learn(za, zc))

@@ -10,17 +10,16 @@ class FeatureBMCLoss(nn.Module):
         L = -1/B sum_i log softmax_i(-d(z_i^a, z_j^c) / tau over j) = cross_entropy(logits, arange(B)),
     d = squared Euclidean distance (dist='l2', default) or L1 distance (dist='l1').
     relative=True: tau is multiplied by the mean distance d between the clean features of the batch (j != i).
-    learnable=True: tau (the multiplier when relative) is an nn.Parameter initialised to temperature and trained
-    with the loss (as noise_sigma of BMC); clamped to >= min_temperature in the forward."""
+    learnable=True: tau (the multiplier when relative) is learned with the loss through log tau (an nn.Parameter
+    initialised to log(temperature)): tau = exp(log_temperature) stays positive, and the gradient w.r.t. log tau
+    scales as 1/tau instead of 1/tau^2 (multiplicative, well-conditioned updates, also with SGD)."""
 
-    def __init__(self, temperature=1.0, relative=False, dist='l2', learnable=False,
-                 min_temperature=1e-4):
+    def __init__(self, temperature=1.0, relative=False, dist='l2', learnable=False):
         super().__init__()
         assert temperature > 0 and dist in ('l2', 'l1')
         self.learnable = learnable
-        self.min_temperature = min_temperature
         if learnable:
-            self.temperature = nn.Parameter(torch.tensor(float(temperature)))
+            self.log_temperature = nn.Parameter(torch.tensor(float(temperature)).log())
         else:
             self.temperature = temperature
         self.relative = relative
@@ -29,7 +28,7 @@ class FeatureBMCLoss(nn.Module):
     @property
     def tau(self):
         """Current temperature as a float (the multiplier of the mean teacher distance when relative)."""
-        return max(self.temperature.item(), self.min_temperature) if self.learnable else self.temperature
+        return self.log_temperature.exp().item() if self.learnable else self.temperature
 
     def distance(self, a, b):
         return torch.cdist(a, b, p=2).square() if self.dist == 'l2' else torch.cdist(a, b, p=1)
@@ -37,7 +36,7 @@ class FeatureBMCLoss(nn.Module):
     def forward(self, aug_features, clean_features):
         clean_features = clean_features.detach()
         distances = self.distance(aug_features, clean_features)                    # [B, B]
-        tau = self.temperature.clamp_min(self.min_temperature) if self.learnable else self.temperature
+        tau = self.log_temperature.exp() if self.learnable else self.temperature
         if self.relative:
             with torch.no_grad():   # scale only; the product stays outside so a learnable tau gets its gradient
                 n = clean_features.size(0)

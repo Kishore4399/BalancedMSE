@@ -15,7 +15,7 @@
 # (FBMC) on AugMix-ed images; the pretrained head is kept frozen (no head retraining any more). At most MAX_STEPS
 # steps, val evaluation + model selection (bMAE) every EVAL_EVERY steps, early stopping after PATIENCE evaluations
 # without improvement. Uniformly random minibatches; FBMC uses the squared L2 (FBMC_DIST=l2) or the L1 (FBMC_DIST=l1)
-# distance and its tau is learned (FBMC_TAU = initial value, FBMC_TAU_LR its lr; FIX_FBMC_TAU=1 keeps it fixed).
+# distance and its tau is learned as log tau (FBMC_TAU = initial value, FBMC_TAU_LR its lr; FIX_FBMC_TAU=1 keeps it fixed).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
 #   bash train_augmix_2stage.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'
@@ -47,7 +47,7 @@ EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection ev
 PATIENCE="${PATIENCE:-10}"                 # early stopping: stop after PATIENCE evaluations without val bMAE improvement (0: off)
 LR="${LR:-0.001}"                         # lr of the adapted parameters (BN gamma / beta or backbone)
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature (initial value), relative to the mean squared teacher distance
-FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
+FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable log tau (tau = exp(log tau))
 FIX_FBMC_TAU="${FIX_FBMC_TAU:-0}"          # 1: tau fixed at FBMC_TAU
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 EXTRA="${EXTRA:-}"

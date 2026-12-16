@@ -6,7 +6,7 @@ augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is Au
 (the pretrained model, eval mode) maps x to z^c = f0(x), the student maps A(x) to z^a = f(A(x)):
     L_FBMC = -1/N sum_i log [ exp(-d(z_i^a, z_i^c) / tau) / sum_j exp(-d(z_i^a, z_j^c) / tau) ]
 d = squared Euclidean distance (--fbmc_dist l2) or L1 (l1); tau = --fbmc_tau, or --fbmc_tau * mean teacher distance
-of the batch with --fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr (as noise_sigma of Balanced MSE)
+of the batch with --fbmc_tau_relative; log tau is learned with the loss at --fbmc_tau_lr (as noise_sigma of Balanced MSE)
 unless --fix_fbmc_tau (PCA / SSA component weights of the FBMC distance: branch augmix-pca, no effect).
 AugMix only with --retrain_split train. On another split (val / calib) the student gets the source augmentation x
 (no AugMix) and the FBMC target of an image of age y is not the teacher feature of the image but the pre-computed bin
@@ -81,7 +81,7 @@ parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
                     help='FBMC distance: squared Euclidean (l2, the BMC kernel) or L1')
 parser.add_argument('--fix_fbmc_tau', action='store_true', default=False,
                     help='keep tau fixed (default: learned with the loss, as noise_sigma of Balanced MSE)')
-parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable tau')
+parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable log tau')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='imdb_wiki', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -118,7 +118,7 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                       if args.retrain_split == 'train' else '_noaugmix-bincenter')
                    + f'_adapt-{args.adapt}-max{args.max_steps}-eval{args.eval_every}-pat{args.patience}'
                    + f'_fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
-                   + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
+                   + ('' if args.fix_fbmc_tau else f'-learnlog{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
 prepare_folders(args)
@@ -257,7 +257,7 @@ def main():
     print(f'=====> adapt={args.adapt} (head frozen), at most {args.max_steps} steps, val every {args.eval_every} '
           f'steps, early stopping after {args.patience} evaluations without improvement, lr {args.lr}, '
           f'FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
-          + (', fixed' if args.fix_fbmc_tau else f', learned (lr {args.fbmc_tau_lr})')
+          + (', fixed' if args.fix_fbmc_tau else f', learned as log tau (lr {args.fbmc_tau_lr})')
           + (', squared L2' if args.fbmc_dist == 'l2' else ', L1'))
     # Data
     print('=====> Preparing data...')
@@ -345,7 +345,8 @@ def main():
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
         torch.optim.SGD(params, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
     if not args.fix_fbmc_tau:   # as noise_sigma of Balanced MSE: own lr
-        optimizer.add_param_group({'params': [fbmc.temperature], 'lr': args.fbmc_tau_lr, 'name': 'fbmc_tau'})
+        optimizer.add_param_group({'params': [fbmc.log_temperature], 'lr': args.fbmc_tau_lr, 'weight_decay': 0.,
+                                   'name': 'fbmc_log_tau'})
 
     total, every = args.max_steps, args.eval_every
     print(f'===> At most {total} steps ({total / len(train_loader):.2f} epochs of {len(train_loader)} steps), '
