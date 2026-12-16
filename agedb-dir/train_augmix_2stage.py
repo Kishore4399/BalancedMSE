@@ -12,7 +12,8 @@ AugMix only with --retrain_split train. On another split (val / calib) the stude
 (no AugMix) and the FBMC target of an image of age y is not the teacher feature of the image but the pre-computed bin
 centre of age y: the mean teacher feature of the clean training images of that (integer) age, fitted once per
 pretrained checkpoint and cached next to it as fbmc_bin_centers_<dataset>.pt (ages missing from the training set get
-the centre of the nearest training age).
+the centre of the nearest training age). --retrain_split val: the val split is halved (per age, seeded by --seed): one
+half trains, the other half is used for model selection / early stopping (train / calib: the whole val split).
 Uniformly random minibatches, at most --max_steps steps at --lr. Every --eval_every steps: val evaluation with the
 pretrained head on the adapted features and model selection by the val metric (bMAE with --balanced_metric) ->
 ckpt.best.pth.tar; early stopping when the val metric has not improved for --patience evaluations in a row.
@@ -54,7 +55,9 @@ parser.add_argument('--retrain_split', type=str, default='train', choices=['trai
                          'of the ages)')
 parser.add_argument('--balanced_metric', action='store_true', default=False,
                     help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
-parser.add_argument('--seed', type=int, default=0, help='seed of the augmix check (image subset, AugMix views)')
+parser.add_argument('--seed', type=int, default=0,
+                    help='seed of the augmix check (image subset, AugMix views) and of the val halving '
+                         '(--retrain_split val)')
 
 # AugMix (defaults of the AugMix paper / augmix_ops)
 parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_SETS), help='AugMix operation set')
@@ -109,7 +112,7 @@ USE_AUGMIX = args.retrain_split == 'train'   # other splits: source augmentation
 if args.store_root is None:   # experiment folder goes next to the pretrained ckpt
     args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
 args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if args.store_name else '')
-                   + (f'_{args.retrain_split}' if args.retrain_split != 'train' else '')
+                   + ({'train': '', 'val': f'_valhalf-seed{args.seed}'}.get(args.retrain_split, f'_{args.retrain_split}'))
                    + ('_balanced_metric' if args.balanced_metric else '')
                    + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
                       if args.retrain_split == 'train' else '_noaugmix-bincenter')
@@ -265,7 +268,13 @@ def main():
     df_calib = df[df['split'] == 'calib']
     df_retrain = df[df['split'] == args.retrain_split]
     assert len(df_retrain), f"split '{args.retrain_split}' not found in {args.dataset}.csv"
-    print(f"Training split: {args.retrain_split} ({len(df_retrain)} samples), uniformly random minibatches")
+    df_select = df_val   # model selection / early stopping
+    if args.retrain_split == 'val':   # one half of val trains, the other half selects the model
+        df_retrain, df_select = halve_by_age(df_val, args.seed)
+        print(f"Val split halved per age (seed {args.seed}): {len(df_retrain)} images train, {len(df_select)} images "
+              f"select the model")
+    print(f"Training split: {args.retrain_split} ({len(df_retrain)} samples), uniformly random minibatches; "
+          f"model selection on {len(df_select)} val images")
 
     # split='train' only selects the (unchanged) training augmentation
     train_dataset = AgeDBAugMix(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size, split='train')
@@ -276,6 +285,8 @@ def main():
                               num_workers=args.workers, pin_memory=True, drop_last=False)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
                             num_workers=args.workers, pin_memory=True, drop_last=False)
+    # model selection: the selection half of val (--retrain_split val) or the whole val split
+    select_loader = val_loader_of(df_select) if args.retrain_split == 'val' else val_loader
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.workers, pin_memory=True, drop_last=False)
     dump_loaders = {'val': val_loader, 'test': test_loader}  # for {split}_before.csv / {split}_after.csv
@@ -345,14 +356,12 @@ def main():
         train_loss = train_adapt(batches, n, model, teacher, optimizer, step, total, fbmc, bin_centers)
         step += n
         # model selection as train.py, with the pretrained head on the adapted features
-        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
+        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(select_loader, model,
                                                                                 train_labels=train_labels)
         loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
         is_best = loss_metric < best_loss
-        if args.retrain_split == 'val':  # val is the training set -> no model selection on it, keep the last step
-            is_best = True
         best_loss = min(loss_metric, best_loss)
         bad_evals = 0 if is_best else bad_evals + 1
         save_checkpoint(args, {'step': step, 'epoch': step / len(train_loader), 'model': args.model,
@@ -479,6 +488,25 @@ def bn_eval(model):
     for m in model.modules():
         if isinstance(m, nn.BatchNorm2d):
             m.eval()
+
+
+def halve_by_age(df, seed):
+    """Split df in two halves per integer age (shuffled with seed): (training half, model-selection half); an age
+    with an odd count gives the extra image to the training half."""
+    rng = np.random.default_rng(seed)
+    first, second = [], []
+    for _, g in df.groupby(df['age'].round().astype(int)):
+        idx = rng.permutation(g.index.to_numpy())
+        k = (len(idx) + 1) // 2
+        first.extend(idx[:k])
+        second.extend(idx[k:])
+    return df.loc[sorted(first)], df.loc[sorted(second)]
+
+
+def val_loader_of(df):
+    return DataLoader(AgeDB(data_dir=args.data_dir, df=df, img_size=args.img_size, split='val'),
+                      batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True,
+                      drop_last=False)
 
 
 def cycle(loader):
