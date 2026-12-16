@@ -34,6 +34,10 @@
 # Do not put such a command (bash train_augmix_2stage.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2  \
+#       bash train_augmix_2stage.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'
+
+
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
 MODES="${MODES:-bn}"                 # bn = BN gamma / beta, backbone = whole backbone (the head is always frozen)
@@ -41,7 +45,7 @@ RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # training split(s): train (AugMix, tea
 MAX_STEPS="${MAX_STEPS:-10000}"            # maximum training steps
 EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection every N steps
 PATIENCE="${PATIENCE:-10}"                 # early stopping: stop after PATIENCE evaluations without val bMAE improvement (0: off)
-LR="${LR:-0.0001}"                         # lr of the adapted parameters (BN gamma / beta or backbone)
+LR="${LR:-0.001}"                         # lr of the adapted parameters (BN gamma / beta or backbone)
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature (initial value), relative to the mean squared teacher distance
 FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable tau
 FIX_FBMC_TAU="${FIX_FBMC_TAU:-0}"          # 1: tau fixed at FBMC_TAU
@@ -100,7 +104,7 @@ python train_augmix_2stage.py \
     --retrain_split "$split" \
     --loss l1 \
     --balanced_metric \
-    --optimizer adam \
+    --optimizer sgd \
     --lr "$LR" \
     --batch_size 256 \
     --workers 8 \
