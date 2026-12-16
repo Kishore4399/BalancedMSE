@@ -8,8 +8,11 @@ augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is Au
 d = squared Euclidean distance (--fbmc_dist l2) or L1 (l1); tau = --fbmc_tau, or --fbmc_tau * mean teacher distance
 of the batch with --fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr (as noise_sigma of Balanced MSE)
 unless --fix_fbmc_tau (PCA / SSA component weights of the FBMC distance: branch augmix-pca, no effect).
-AugMix only with --retrain_split train: on another split (val / calib) the student gets the source augmentation x
-itself, the same view as the teacher (ablation without AugMix).
+AugMix only with --retrain_split train. On another split (val / calib) the student gets the source augmentation x
+(no AugMix) and the FBMC target of an image of age y is not the teacher feature of the image but the pre-computed bin
+centre of age y: the mean teacher feature of the clean training images of that (integer) age, fitted once per
+pretrained checkpoint and cached next to it as fbmc_bin_centers_<dataset>.pt (ages missing from the training set get
+the centre of the nearest training age).
 Uniformly random minibatches, at most --max_steps steps at --lr. Every --eval_every steps: val evaluation with the
 pretrained head on the adapted features and model selection by the val metric (bMAE with --balanced_metric) ->
 ckpt.best.pth.tar; early stopping when the val metric has not improved for --patience evaluations in a row.
@@ -47,7 +50,8 @@ os.environ["KMP_WARNINGS"] = "FALSE"
 parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument('--retrain_split', type=str, default='train', choices=['train', 'val', 'calib'],
                     help='which split of the csv the adaptation trains on; AugMix only for train (other splits: the '
-                         'student sees the source augmentation x, as the teacher)')
+                         'student sees the source augmentation x and the FBMC targets are the train-set bin centres '
+                         'of the ages)')
 parser.add_argument('--balanced_metric', action='store_true', default=False,
                     help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
 parser.add_argument('--seed', type=int, default=0, help='seed of the augmix check (image subset, AugMix views)')
@@ -101,14 +105,14 @@ args, unknown = parser.parse_known_args()
 assert args.pretrained, 'set --pretrained: the pretrained model to adapt'
 args.resume, args.evaluate = '', False   # read by utils.prepare_folders
 assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
-USE_AUGMIX = args.retrain_split == 'train'   # other splits: the student sees the source augmentation x (no AugMix)
+USE_AUGMIX = args.retrain_split == 'train'   # other splits: source augmentation x (no AugMix), bin-centre targets
 if args.store_root is None:   # experiment folder goes next to the pretrained ckpt
     args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
 args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if args.store_name else '')
                    + (f'_{args.retrain_split}' if args.retrain_split != 'train' else '')
                    + ('_balanced_metric' if args.balanced_metric else '')
                    + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
-                      if args.retrain_split == 'train' else '_noaugmix')
+                      if args.retrain_split == 'train' else '_noaugmix-bincenter')
                    + f'_adapt-{args.adapt}-max{args.max_steps}-eval{args.eval_every}-pat{args.patience}'
                    + f'_fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
                    + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
@@ -245,7 +249,8 @@ def main():
         print(f"Use GPU: {args.gpu} for training")
 
     print(f'=====> {augmix_setting()}' if USE_AUGMIX else
-          f'=====> No AugMix (training split {args.retrain_split}): the student sees the source augmentation x')
+          f'=====> No AugMix (training split {args.retrain_split}): the student sees the source augmentation x, the '
+          f'FBMC targets are the train-set bin centres of the ages')
     print(f'=====> adapt={args.adapt} (head frozen), at most {args.max_steps} steps, val every {args.eval_every} '
           f'steps, early stopping after {args.patience} evaluations without improvement, lr {args.lr}, '
           f'FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
@@ -318,6 +323,12 @@ def main():
     for p in params:
         p.requires_grad = True
     print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params) with the FBMC loss')
+    bin_centers = None
+    if not USE_AUGMIX:   # FBMC targets: mean teacher feature of the clean training images of each age
+        centers_loader = DataLoader(IMDBWIKI(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
+                                    batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
+                                    pin_memory=True)
+        bin_centers = load_or_fit_bin_centers(teacher, centers_loader)
     fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist,
                           learnable=not args.fix_fbmc_tau).cuda()
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
@@ -331,7 +342,7 @@ def main():
     best_loss, bad_evals, batches, step = 1e5, 0, cycle(train_loader), 0
     while step < total:
         n = min(every, total - step)
-        train_loss = train_adapt(batches, n, model, teacher, optimizer, step, total, fbmc)
+        train_loss = train_adapt(batches, n, model, teacher, optimizer, step, total, fbmc, bin_centers)
         step += n
         # model selection as train.py, with the pretrained head on the adapted features
         val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
@@ -389,6 +400,41 @@ def main():
 
 
 @torch.no_grad()
+def load_or_fit_bin_centers(teacher, loader):
+    """Bin centres of the training set: mean teacher (pretrained) feature of the clean training images (eval
+    transform) of every integer age. Fitted once per checkpoint and cached next to it as
+    fbmc_bin_centers_<dataset>.pt. Returns a function labels [B] -> centres [B, D]; an age without training images
+    gets the centre of the nearest training age (ties: the younger one)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(args.pretrained)), f'fbmc_bin_centers_{args.dataset}.pt')
+    if os.path.isfile(path):
+        bins = torch.load(path, map_location='cpu')
+        print(f'===> Loaded bin centres ({len(bins["ages"])} ages, {int(bins["counts"].sum())} train images) '
+              f'from {path}')
+    else:
+        print(f'===> Computing the bin centres (mean teacher feature per training age) -> {path}')
+        teacher.eval()
+        sums, counts = {}, {}
+        for inputs, targets, _ in loader:
+            f = teacher(inputs.cuda(non_blocking=True))[1].double().cpu()
+            for a in torch.unique(targets.view(-1).round()).tolist():
+                m = targets.view(-1).round() == a
+                sums[a] = sums.get(a, 0) + f[m].sum(0)
+                counts[a] = counts.get(a, 0) + int(m.sum())
+        ages = sorted(sums)
+        bins = {'ages': torch.tensor(ages, dtype=torch.float32),
+                'centers': torch.stack([sums[a] / counts[a] for a in ages]).float(),
+                'counts': torch.tensor([counts[a] for a in ages]), 'pretrained': args.pretrained}
+        tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may compute it at once
+        torch.save(bins, tmp)
+        os.replace(tmp, path)
+    ages, centers = bins['ages'].cuda(), bins['centers'].cuda()
+
+    def lookup(labels):
+        return centers[(labels.float().round().view(-1, 1) - ages.view(1, -1)).abs().argmin(1)]
+    return lookup
+
+
+@torch.no_grad()
 def extract_features(net, loader):
     net.eval()
     feats, labels = [], []
@@ -442,8 +488,9 @@ def cycle(loader):
             yield batch
 
 
-def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, fbmc):
-    """Stage 1, n_steps steps: FBMC between the student features of A(x) and the frozen teacher features of x."""
+def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, fbmc, bin_centers=None):
+    """n_steps steps of FBMC between the student features of A(x) and the frozen teacher features of x; with
+    bin_centers (no AugMix), the targets are the train-set bin centres of the labels instead of f0(x)."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
     losses = AverageMeter('Loss (FBMC)', ':.4f')
@@ -454,11 +501,14 @@ def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, fbmc)
     student = nn.DataParallel(WithFeatures(model.module))   # shares the parameters of model
     end = time.time()
     for idx in range(n_steps):
-        inputs, inputs_aug, _, _ = next(batches)
+        inputs, inputs_aug, targets, _ = next(batches)
         data_time.update(time.time() - end)
         inputs, inputs_aug = inputs.cuda(non_blocking=True), inputs_aug.cuda(non_blocking=True)
-        with torch.no_grad():
-            _, feat_clean = teacher(inputs)                   # z^c = f0(x), frozen teacher
+        if bin_centers is not None:                           # z^c = train-set bin centre of the label
+            feat_clean = bin_centers(targets.view(-1).cuda(non_blocking=True))
+        else:
+            with torch.no_grad():
+                _, feat_clean = teacher(inputs)               # z^c = f0(x), frozen teacher
         _, feat_aug = student(inputs_aug)                     # z^a = f(A(x))
         loss = fbmc(feat_aug, feat_clean)
         assert not (np.isnan(loss.item()) or loss.item() > 1e6), f"Loss explosion: {loss.item()}"

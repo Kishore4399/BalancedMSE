@@ -1,4 +1,4 @@
-"""Show a few training images and their AugMix views, exactly as train_augmix.py builds them.
+"""Show a few training images and their AugMix views, exactly as train_augmix_2stage.py builds them.
 
 Each row is one image (its age in the row label). Columns:
     original | x = source augmentation (Resize, RandomCrop(padding 16), flip) | A(x) view 1 ... view K

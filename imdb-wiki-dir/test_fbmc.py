@@ -104,16 +104,6 @@ def test_l1_clean_feature_is_stationary():
         assert loss(zc + step, zc) >= base - 1e-9
 
 
-def test_projection():
-    """projection = (mean, W): the loss equals the loss on (z - mean) @ W."""
-    za, zc = data(d=8)
-    g = torch.Generator().manual_seed(3)
-    mean = torch.randn(8, generator=g, dtype=za.dtype)
-    w = torch.linalg.qr(torch.randn(8, 3, generator=g, dtype=za.dtype))[0]
-    lp = FeatureBMCLoss(1.0, projection=(mean, w)).double()(za, zc)
-    assert torch.allclose(lp, explicit((za - mean) @ w, (zc - mean) @ w, 1.0), atol=1e-10)
-
-
 def test_learnable_tau():
     za, zc = data()
     fixed = FeatureBMCLoss(0.3, relative=True).double()

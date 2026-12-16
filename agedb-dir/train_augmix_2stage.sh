@@ -23,7 +23,7 @@
 #   DRY_RUN=1 bash train_augmix_2stage.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train_augmix_2stage.sh '...'   # at most 4 tasks running at the same time
 #   MODES="bn backbone" bash train_augmix_2stage.sh '...'        # what is adapted
-#   RETRAIN_SPLIT="train calib" bash train_augmix_2stage.sh '...'  # several splits = one task each (AugMix only on train)
+#   RETRAIN_SPLIT="train calib" bash train_augmix_2stage.sh '...'  # one task per split; calib / val: no AugMix, bin-centre targets
 #   EXTRA="--fbmc_dist l1" bash train_augmix_2stage.sh '...'     # any further train_augmix_2stage.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
@@ -37,7 +37,7 @@
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
 MODES="${MODES:-bn}"                 # bn = BN gamma / beta, backbone = whole backbone (the head is always frozen)
-RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # training split(s): train (with AugMix) / val / calib (no AugMix: source augmentation only); several = one task each
+RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"  # training split(s): train (AugMix, teacher targets) / val / calib (no AugMix, train-set bin-centre targets); several = one task each
 MAX_STEPS="${MAX_STEPS:-10000}"            # maximum training steps
 EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection every N steps
 PATIENCE="${PATIENCE:-10}"                 # early stopping: stop after PATIENCE evaluations without val bMAE improvement (0: off)

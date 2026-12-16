@@ -1,12 +1,12 @@
 """Prediction error per age before / after retraining, val + test pooled.
 
-Reads {val,test}_{before,after}.csv (y_pred, y_true) written by train.py / train_augmix.py into a run folder and the
+Reads {val,test}_{before,after}.csv (y_pred, y_true) written by train.py / train_augmix_2stage.py into a run folder and the
 train labels of <data_dir>/<dataset>.csv (shot groups: many > 100, few < 20 train images per age, as in validate()).
 Writes <run folder>/bias.png:
 
     left    mean |p - y| per age (after: dots coloured by shot group + 5-age running mean; before: grey running mean)
     middle  feature space, independent of the regression head: mean signed error of the feature-space age
-            (the nearest train-age centroid of the features, {split}_feat_{stage}.csv from train_augmix.py) per age.
+            (the nearest train-age centroid of the features, {split}_feat_{stage}.csv from train_augmix_2stage.py) per age.
             Regression to the mean shows up as > 0 at young ages and < 0 at old ages; flat at 0: no bias.
             Without the _feat files: mean signed error p - y of the predictions.
     right   MAE per shot group, before (hatched) vs after (solid), 95% bootstrap CI over images
