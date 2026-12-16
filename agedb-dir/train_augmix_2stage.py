@@ -7,12 +7,9 @@ augmentation (Resize, RandomCrop(padding 16), horizontal flip) -> x, and x is Au
     L_FBMC = -1/N sum_i log [ exp(-d(z_i^a, z_i^c) / tau) / sum_j exp(-d(z_i^a, z_j^c) / tau) ]
 d = squared Euclidean distance (--fbmc_dist l2) or L1 (l1); tau = --fbmc_tau, or --fbmc_tau * mean teacher distance
 of the batch with --fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr (as noise_sigma of Balanced MSE)
-unless --fix_fbmc_tau; --fbmc_pca K: distances between the projections on the top-K principal components of the
-teacher's clean training features (fitted once per pretrained checkpoint, cached next to it as fbmc_pca_<dataset>.pt).
---fbmc_weight ssa: per-component weights as SSA (Adachi et al., ICLR 2025, Eq. 5), alpha_d = 1 + |w^T v_d| with w
-the (frozen) regressor weight and v_d the d-th principal direction (all D directions when --fbmc_pca 0):
-d(a, c) = sum_d alpha_d (v_d^T (a - c))^2 for l2 (sum_d alpha_d |v_d^T (a - c)| for l1), i.e. an anisotropic Gaussian
-noise model with a smaller variance along the directions the regressor reads.
+unless --fix_fbmc_tau (PCA / SSA component weights of the FBMC distance: branch augmix-pca, no effect).
+AugMix only with --retrain_split train: on another split (val / calib) the student gets the source augmentation x
+itself, the same view as the teacher (ablation without AugMix).
 Uniformly random minibatches, at most --max_steps steps at --lr. Every --eval_every steps: val evaluation with the
 pretrained head on the adapted features and model selection by the val metric (bMAE with --balanced_metric) ->
 ckpt.best.pth.tar; early stopping when the val metric has not improved for --patience evaluations in a row.
@@ -24,7 +21,6 @@ import copy
 import time
 import argparse
 import logging
-from tqdm import tqdm
 import pandas as pd
 from collections import defaultdict
 from scipy.stats import gmean
@@ -50,7 +46,8 @@ os.environ["KMP_WARNINGS"] = "FALSE"
 
 parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument('--retrain_split', type=str, default='train', choices=['train', 'val', 'calib'],
-                    help='which split of the csv the adaptation trains on')
+                    help='which split of the csv the adaptation trains on; AugMix only for train (other splits: the '
+                         'student sees the source augmentation x, as the teacher)')
 parser.add_argument('--balanced_metric', action='store_true', default=False,
                     help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
 parser.add_argument('--seed', type=int, default=0, help='seed of the augmix check (image subset, AugMix views)')
@@ -78,11 +75,6 @@ parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
 parser.add_argument('--fix_fbmc_tau', action='store_true', default=False,
                     help='keep tau fixed (default: learned with the loss, as noise_sigma of Balanced MSE)')
 parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable tau')
-parser.add_argument('--fbmc_pca', type=int, default=0,
-                    help='> 0: FBMC on the top-K principal components of the teacher clean training features '
-                         '(fitted once, cached in the pretrained folder as fbmc_pca_<dataset>.pt); 0: no PCA')
-parser.add_argument('--fbmc_weight', type=str, default='none', choices=['none', 'ssa'],
-                    help='per-principal-component weights of the FBMC distance: none, or ssa = 1 + |w^T v_d| (SSA)')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='agedb', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -109,17 +101,17 @@ args, unknown = parser.parse_known_args()
 assert args.pretrained, 'set --pretrained: the pretrained model to adapt'
 args.resume, args.evaluate = '', False   # read by utils.prepare_folders
 assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
+USE_AUGMIX = args.retrain_split == 'train'   # other splits: the student sees the source augmentation x (no AugMix)
 if args.store_root is None:   # experiment folder goes next to the pretrained ckpt
     args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
 args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if args.store_name else '')
                    + (f'_{args.retrain_split}' if args.retrain_split != 'train' else '')
                    + ('_balanced_metric' if args.balanced_metric else '')
-                   + f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
+                   + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
+                      if args.retrain_split == 'train' else '_noaugmix')
                    + f'_adapt-{args.adapt}-max{args.max_steps}-eval{args.eval_every}-pat{args.patience}'
                    + f'_fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
                    + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
-                   + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '')
-                   + (f'-w{args.fbmc_weight}' if args.fbmc_weight != 'none' else '')
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
 prepare_folders(args)
@@ -141,7 +133,7 @@ tb_logger = Logger(logdir=os.path.join(args.store_root, args.store_name), flush_
 
 class AgeDBAugMix(AgeDB):
     """Train image -> (x, A(x), label, weight): x with the source augmentation (as AgeDB split='train'), A(x) the
-    AugMix of the same x; both normalised as AgeDB ([.5] * 3)."""
+    AugMix of the same x; both normalised as AgeDB ([.5] * 3). Without AugMix (USE_AUGMIX False): A(x) = x."""
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -156,12 +148,16 @@ class AgeDBAugMix(AgeDB):
         img = crop_pad(img, 0, rng)          # RandomCrop(img_size, padding=16)
         if rng.random() < 0.5:               # RandomHorizontalFlip
             img = hflip(img, 0, rng)
-        aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
-        aug = ((aug - 0.5) / 0.5).transpose(2, 0, 1).copy()
+        x = torch.from_numpy(to_array(img))
+        if USE_AUGMIX:
+            aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
+            aug = torch.from_numpy(((aug - 0.5) / 0.5).transpose(2, 0, 1).copy())
+        else:   # no AugMix: the student gets the source-augmented x itself
+            aug = x
         label = np.asarray([row['age']]).astype('float32')
         weight = np.asarray([self.weights[index]]).astype('float32') if self.weights is not None \
             else np.asarray([np.float32(1.)])
-        return torch.from_numpy(to_array(img)), torch.from_numpy(aug), label, weight
+        return x, aug, label, weight
 
 
 class AgeDBAugMixEval(AgeDB):
@@ -248,14 +244,13 @@ def main():
     if args.gpu is not None:
         print(f"Use GPU: {args.gpu} for training")
 
-    print(f'=====> {augmix_setting()}')
+    print(f'=====> {augmix_setting()}' if USE_AUGMIX else
+          f'=====> No AugMix (training split {args.retrain_split}): the student sees the source augmentation x')
     print(f'=====> adapt={args.adapt} (head frozen), at most {args.max_steps} steps, val every {args.eval_every} '
           f'steps, early stopping after {args.patience} evaluations without improvement, lr {args.lr}, '
           f'FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
           + (', fixed' if args.fix_fbmc_tau else f', learned (lr {args.fbmc_tau_lr})')
-          + (', squared L2' if args.fbmc_dist == 'l2' else ', L1')
-          + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else '')
-          + (f', component weights {args.fbmc_weight}' if args.fbmc_weight != 'none' else ''))
+          + (', squared L2' if args.fbmc_dist == 'l2' else ', L1'))
     # Data
     print('=====> Preparing data...')
     print(f"File (.csv): {args.dataset}.csv")
@@ -307,10 +302,11 @@ def main():
     teacher = nn.DataParallel(WithFeatures(copy.deepcopy(model.module))).cuda().eval()
     for p in teacher.parameters():
         p.requires_grad = False
-    try:   # pretrained model on clean vs AugMix-ed images, before training
-        augmix_check(teacher, df_retrain, val_loader, train_labels)
-    except Exception as e:
-        print(f"===> augmix check failed: {e}")
+    if USE_AUGMIX:
+        try:   # pretrained model on clean vs AugMix-ed images, before training
+            augmix_check(teacher, df_retrain, val_loader, train_labels)
+        except Exception as e:
+            print(f"===> augmix check failed: {e}")
 
     cudnn.benchmark = True
 
@@ -322,14 +318,7 @@ def main():
     for p in params:
         p.requires_grad = True
     print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params) with the FBMC loss')
-    projection = None
-    if args.fbmc_pca > 0 or args.fbmc_weight != 'none':
-        pca_loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
-                                batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-        projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)   # k = 0: all components
-        if args.fbmc_weight == 'ssa':
-            projection = ssa_weighted(projection, model.module.linear.weight.detach().cpu().float().view(-1))
-    fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection,
+    fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist,
                           learnable=not args.fix_fbmc_tau).cuda()
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
         torch.optim.SGD(params, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
@@ -397,56 +386,6 @@ def main():
         print(f"===> plot_bias failed: {e}")
     print_test_comparison()
     print("Done")
-
-
-@torch.no_grad()
-def load_or_fit_pca(teacher, loader, k):
-    """PCA of the teacher (pretrained model) features of the clean training images (eval transform). It only depends
-    on the checkpoint and the dataset, so it is fitted once and cached next to the checkpoint as
-    fbmc_pca_<dataset>.pt (mean, all components sorted by explained variance, eigenvalues); returns (mean, top-k)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(args.pretrained)), f'fbmc_pca_{args.dataset}.pt')
-    if os.path.isfile(path):
-        pca = torch.load(path, map_location='cpu')
-        print(f'===> Loaded PCA ({pca["n"]} train images) from {path}')
-    else:
-        print(f'===> Fitting PCA on the teacher features of the clean training images -> {path}')
-        teacher.eval()
-        n, s1, s2 = 0, None, None
-        for inputs, _, _ in tqdm(loader):
-            f = teacher(inputs.cuda(non_blocking=True))[1].double()
-            s1 = f.sum(0) if s1 is None else s1 + f.sum(0)
-            s2 = f.T @ f if s2 is None else s2 + f.T @ f
-            n += f.size(0)
-        mean = s1 / n
-        cov = (s2 - n * torch.outer(mean, mean)) / (n - 1)
-        eigvals, eigvecs = torch.linalg.eigh(cov)
-        order = torch.argsort(eigvals, descending=True)
-        pca = {'mean': mean.float().cpu(), 'components': eigvecs[:, order].float().cpu(),
-               'eigvals': eigvals[order].clamp_min(0).float().cpu(), 'n': n, 'pretrained': args.pretrained}
-        tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may fit it at once
-        torch.save(pca, tmp)
-        os.replace(tmp, path)
-    k = k if k > 0 else pca['components'].size(1)   # 0: every component (rotation only, distances unchanged)
-    assert k <= pca['components'].size(1), f"--fbmc_pca {k} > feature dim {pca['components'].size(1)}"
-    ratio = (pca['eigvals'][:k].sum() / pca['eigvals'].sum()).item()
-    print(f'===> FBMC on the top {k} principal components ({100 * ratio:.1f}% of the variance)')
-    return pca['mean'], pca['components'][:, :k]
-
-
-def ssa_weighted(projection, w):
-    """SSA dimension weights (Adachi et al., ICLR 2025, Eq. 5): alpha_d = 1 + |w^T v_d| for the unit principal
-    directions v_d (columns of the components). Folded into the projection: the columns are scaled by sqrt(alpha_d)
-    for the squared L2 distance (sum_d alpha_d delta_d^2) or by alpha_d for L1 (sum_d alpha_d |delta_d|).
-    The weights are saved as fbmc_alpha.csv in the run folder."""
-    mean, comps = projection
-    alpha = 1. + (w @ comps).abs()
-    scale = alpha.sqrt() if args.fbmc_dist == 'l2' else alpha
-    top = torch.argsort(alpha, descending=True)[:5].tolist()
-    print(f'===> SSA component weights over {alpha.numel()} components: min {alpha.min():.4f}, mean {alpha.mean():.4f}, '
-          f'max {alpha.max():.4f}; largest at components {top}; |w| = {w.norm():.4f}')
-    pd.DataFrame({'component': range(alpha.numel()), 'alpha': alpha.numpy()}).to_csv(
-        os.path.join(args.store_root, args.store_name, 'fbmc_alpha.csv'), index=False)
-    return mean, comps * scale
 
 
 @torch.no_grad()
