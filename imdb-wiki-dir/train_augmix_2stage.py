@@ -9,6 +9,10 @@ d = squared Euclidean distance (--fbmc_dist l2) or L1 (l1); tau = --fbmc_tau, or
 of the batch with --fbmc_tau_relative; tau is learned with the loss at --fbmc_tau_lr (as noise_sigma of Balanced MSE)
 unless --fix_fbmc_tau; --fbmc_pca K: distances between the projections on the top-K principal components of the
 teacher's clean training features (fitted once per pretrained checkpoint, cached next to it as fbmc_pca_<dataset>.pt).
+--fbmc_weight ssa: per-component weights as SSA (Adachi et al., ICLR 2025, Eq. 5), alpha_d = 1 + |w^T v_d| with w
+the (frozen) regressor weight and v_d the d-th principal direction (all D directions when --fbmc_pca 0):
+d(a, c) = sum_d alpha_d (v_d^T (a - c))^2 for l2 (sum_d alpha_d |v_d^T (a - c)| for l1), i.e. an anisotropic Gaussian
+noise model with a smaller variance along the directions the regressor reads.
 Uniformly random minibatches, at most --max_steps steps at --lr. Every --eval_every steps: val evaluation with the
 pretrained head on the adapted features and model selection by the val metric (bMAE with --balanced_metric) ->
 ckpt.best.pth.tar; early stopping when the val metric has not improved for --patience evaluations in a row.
@@ -77,6 +81,8 @@ parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning ra
 parser.add_argument('--fbmc_pca', type=int, default=0,
                     help='> 0: FBMC on the top-K principal components of the teacher clean training features '
                          '(fitted once, cached in the pretrained folder as fbmc_pca_<dataset>.pt); 0: no PCA')
+parser.add_argument('--fbmc_weight', type=str, default='none', choices=['none', 'ssa'],
+                    help='per-principal-component weights of the FBMC distance: none, or ssa = 1 + |w^T v_d| (SSA)')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='imdb_wiki', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -113,6 +119,7 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                    + f'_fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
                    + ('' if args.fix_fbmc_tau else f'-learn{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
                    + (f'-pca{args.fbmc_pca}' if args.fbmc_pca > 0 else '')
+                   + (f'-w{args.fbmc_weight}' if args.fbmc_weight != 'none' else '')
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
 prepare_folders(args)
@@ -247,7 +254,8 @@ def main():
           f'FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
           + (', fixed' if args.fix_fbmc_tau else f', learned (lr {args.fbmc_tau_lr})')
           + (', squared L2' if args.fbmc_dist == 'l2' else ', L1')
-          + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else ''))
+          + (f', PCA {args.fbmc_pca}' if args.fbmc_pca > 0 else '')
+          + (f', component weights {args.fbmc_weight}' if args.fbmc_weight != 'none' else ''))
     # Data
     print('=====> Preparing data...')
     print(f"File (.csv): {args.dataset}.csv")
@@ -315,10 +323,12 @@ def main():
         p.requires_grad = True
     print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params) with the FBMC loss')
     projection = None
-    if args.fbmc_pca > 0:
+    if args.fbmc_pca > 0 or args.fbmc_weight != 'none':
         pca_loader = DataLoader(IMDBWIKI(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
                                 batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-        projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)
+        projection = load_or_fit_pca(teacher, pca_loader, args.fbmc_pca)   # k = 0: all components
+        if args.fbmc_weight == 'ssa':
+            projection = ssa_weighted(projection, model.module.linear.weight.detach().cpu().float().view(-1))
     fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, projection,
                           learnable=not args.fix_fbmc_tau).cuda()
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
@@ -416,10 +426,27 @@ def load_or_fit_pca(teacher, loader, k):
         tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may fit it at once
         torch.save(pca, tmp)
         os.replace(tmp, path)
-    assert 0 < k <= pca['components'].size(1), f"--fbmc_pca {k} > feature dim {pca['components'].size(1)}"
+    k = k if k > 0 else pca['components'].size(1)   # 0: every component (rotation only, distances unchanged)
+    assert k <= pca['components'].size(1), f"--fbmc_pca {k} > feature dim {pca['components'].size(1)}"
     ratio = (pca['eigvals'][:k].sum() / pca['eigvals'].sum()).item()
     print(f'===> FBMC on the top {k} principal components ({100 * ratio:.1f}% of the variance)')
     return pca['mean'], pca['components'][:, :k]
+
+
+def ssa_weighted(projection, w):
+    """SSA dimension weights (Adachi et al., ICLR 2025, Eq. 5): alpha_d = 1 + |w^T v_d| for the unit principal
+    directions v_d (columns of the components). Folded into the projection: the columns are scaled by sqrt(alpha_d)
+    for the squared L2 distance (sum_d alpha_d delta_d^2) or by alpha_d for L1 (sum_d alpha_d |delta_d|).
+    The weights are saved as fbmc_alpha.csv in the run folder."""
+    mean, comps = projection
+    alpha = 1. + (w @ comps).abs()
+    scale = alpha.sqrt() if args.fbmc_dist == 'l2' else alpha
+    top = torch.argsort(alpha, descending=True)[:5].tolist()
+    print(f'===> SSA component weights over {alpha.numel()} components: min {alpha.min():.4f}, mean {alpha.mean():.4f}, '
+          f'max {alpha.max():.4f}; largest at components {top}; |w| = {w.norm():.4f}')
+    pd.DataFrame({'component': range(alpha.numel()), 'alpha': alpha.numpy()}).to_csv(
+        os.path.join(args.store_root, args.store_name, 'fbmc_alpha.csv'), index=False)
+    return mean, comps * scale
 
 
 @torch.no_grad()
