@@ -26,7 +26,7 @@
 #   EXTRA="--fbmc_pca 128" bash train_augmix_2stage.sh '...'     # any further train_augmix_2stage.py options
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2  FBMC_PCA="0 32 64 128 256 512 1024" \
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2  FBMC_WEIGHT='ssa' FBMC_PCA="128" \
 #       bash train_augmix_2stage.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' \
 #                            'agedb_resnet50_adam_l1_0.00025_64_2026*'
 #   (keep it running after logout: prefix with nohup and append > log/augmix_local.log 2>&1 &)
