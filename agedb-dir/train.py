@@ -70,7 +70,8 @@ parser.add_argument('--balance', type=str, default='none', choices=['none', 'sam
                     help='label-balanced retraining: sampler = balanced minibatches (inverse age frequency, '
                          'with replacement); subset = DFR-style downsampling to at most --subset_per_bin per age')
 parser.add_argument('--subset_per_bin', type=int, default=None, help='max samples per age for --balance subset')
-parser.add_argument('--seed', type=int, default=0, help='seed for --balance subset')
+parser.add_argument('--seed', type=int, default=0,
+                    help='seed for --balance subset and for halving val (--retrain_split val)')
 # AugMix-ed training inputs (e.g. retraining the head on top of an FBMC-adapted backbone, which saw A(x))
 parser.add_argument('--augmix', action='store_true', default=False,
                     help='train on AugMix-ed images A(x) (source augmentation x, then AugMix) instead of x')
@@ -130,7 +131,8 @@ if args.fds:
         args.store_name += f'_{args.fds_sigma}'
     args.store_name += f'_{args.start_update}_{args.start_smooth}_{args.fds_mmt}'
 if args.retrain != 'none':
-    args.store_name += f'_retrain_{args.retrain}_{args.retrain_split}_bal-{args.balance}'
+    args.store_name += (f'_retrain_{args.retrain}_{args.retrain_split}'
+                        + (f'half-seed{args.seed}' if args.retrain_split == 'val' else '') + f'_bal-{args.balance}')
     if args.balance == 'subset':
         args.store_name += f'{args.subset_per_bin}_seed{args.seed}'
 if args.augmix:
@@ -173,6 +175,11 @@ def main():
     df_calib = df[df['split'] == 'calib']
     df_retrain = df[df['split'] == args.retrain_split]
     assert len(df_retrain), f"split '{args.retrain_split}' not found in {args.dataset}.csv"
+    df_select = df_val   # model selection
+    if args.retrain_split == 'val':   # one half of val retrains, the other half selects the model
+        df_retrain, df_select = halve_by_age(df_val, args.seed)
+        print(f"Val split halved per age (seed {args.seed}): {len(df_retrain)} images retrain, {len(df_select)} images "
+              f"select the model")
     if args.balance == 'subset':  # DFR-style: downsample each age to at most subset_per_bin samples
         df_retrain = df_retrain.sample(frac=1, random_state=args.seed)
         df_retrain = df_retrain[df_retrain.groupby(df_retrain['age'].astype(int)).cumcount() < args.subset_per_bin]
@@ -199,6 +206,10 @@ def main():
                               num_workers=args.workers, pin_memory=True, drop_last=False)
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
                             num_workers=args.workers, pin_memory=True, drop_last=False)
+    # model selection: the selection half of val (--retrain_split val) or the whole val split
+    select_loader = val_loader if args.retrain_split != 'val' else DataLoader(
+        AgeDB(data_dir=args.data_dir, df=df_select, img_size=args.img_size, split='val'),
+        batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, drop_last=False)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.workers, pin_memory=True, drop_last=False)
     dump_loaders = {'val': val_loader, 'test': test_loader}  # for {split}_before.csv / {split}_after.csv
@@ -289,15 +300,13 @@ def main():
     for epoch in range(args.start_epoch, args.epoch):
         adjust_learning_rate(optimizer, epoch, args)
         train_loss = train(train_loader, model, optimizer, epoch, criterion)
-        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
+        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(select_loader, model,
                                                                                 train_labels=train_labels)
 
         loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
         is_best = loss_metric < args.best_loss
-        if args.retrain_split == 'val':  # val is the retrain set -> no model selection on it, keep last epoch
-            is_best = True
         args.best_loss = min(loss_metric, args.best_loss)
         print(f"Best {'L1' if 'l1' in args.loss else 'MSE'} Loss: {args.best_loss:.3f}")
         save_checkpoint(args, {
@@ -365,6 +374,19 @@ class AgeDBAugMixTrain(AgeDB):
         weight = np.asarray([self.weights[index]]).astype('float32') if self.weights is not None \
             else np.asarray([np.float32(1.)])
         return aug, label, weight
+
+
+def halve_by_age(df, seed):
+    """Split df in two halves per integer age (shuffled with seed): (training half, model-selection half); an age
+    with an odd count gives the extra image to the training half."""
+    rng = np.random.default_rng(seed)
+    first, second = [], []
+    for _, g in df.groupby(df['age'].round().astype(int)):
+        idx = rng.permutation(g.index.to_numpy())
+        k = (len(idx) + 1) // 2
+        first.extend(idx[:k])
+        second.extend(idx[k:])
+    return df.loc[sorted(first)], df.loc[sorted(second)]
 
 
 def train(train_loader, model, optimizer, epoch, criterion):
