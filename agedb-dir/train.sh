@@ -13,7 +13,7 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   AUGMIX=1 MODES=fc bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*/agedb_resnet50_fbmc_balanced_metric_augmix-augmix-w1-d3-a2.0-s1_adapt-bn-max10000-eval50-pat10_fbmc-t0.2rel-learnlog0.0002-l2_sgd_l1_0.001_256'
+#   AUGMIX=1 MODES=fc RETRAIN_SPLIT=val bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
