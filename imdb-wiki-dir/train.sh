@@ -22,6 +22,7 @@
 #   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=fc bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026-*'
 #   (keep it running after logout: prefix with nohup and append > log/train_local.log 2>&1 &)
 # Do not put such a command (bash train.sh ...) uncommented in this file: it would call itself forever.
+#   AUGMIX=1 MODES=fc bash train.sh '<FBMC run folder glob>'   # Balanced MSE head on top of FBMC, AugMix-ed inputs
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
@@ -29,6 +30,7 @@ DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksi
 MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
+AUGMIX="${AUGMIX:-0}"                      # 1: train on AugMix-ed images A(x) (e.g. head retraining on an FBMC checkpoint)
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
 if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
@@ -73,6 +75,7 @@ python train.py \
     --retrain "$mode" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
+    $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
     --bmse \
     --imp bni \
     --init_noise_sigma 10.0 \

@@ -14,6 +14,9 @@ from tensorboard_logger import Logger
 from resnet import resnet50
 from loss import *
 from datasets import IMDBWIKI
+from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip
+from PIL import Image
+import torchvision.transforms as transforms
 from utils import *
 from balanaced_mse import *
 
@@ -68,6 +71,14 @@ parser.add_argument('--balance', type=str, default='none', choices=['none', 'sam
                          'with replacement); subset = DFR-style downsampling to at most --subset_per_bin per age')
 parser.add_argument('--subset_per_bin', type=int, default=None, help='max samples per age for --balance subset')
 parser.add_argument('--seed', type=int, default=0, help='seed for --balance subset')
+# AugMix-ed training inputs (e.g. retraining the head on top of an FBMC-adapted backbone, which saw A(x))
+parser.add_argument('--augmix', action='store_true', default=False,
+                    help='train on AugMix-ed images A(x) (source augmentation x, then AugMix) instead of x')
+parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_SETS), help='AugMix operation set')
+parser.add_argument('--aug_width', type=int, default=1, help='AugMix: number of chains')
+parser.add_argument('--aug_depth', type=int, default=3, help='AugMix: operations per chain')
+parser.add_argument('--aug_alpha', type=float, default=2., help='AugMix: Dirichlet / Beta parameter')
+parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operation severity')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='imdb_wiki', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -122,6 +133,8 @@ if args.retrain != 'none':
     args.store_name += f'_retrain_{args.retrain}_{args.retrain_split}_bal-{args.balance}'
     if args.balance == 'subset':
         args.store_name += f'{args.subset_per_bin}_seed{args.seed}'
+if args.augmix:
+    args.store_name += f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
 if args.bmse:
     args.store_name += f'_{args.imp}_{args.init_noise_sigma}_{args.sigma_lr}'
     if args.imp == 'gai':
@@ -166,7 +179,11 @@ def main():
     print(f"Retrain split: {args.retrain_split} ({len(df_retrain)} samples), balance: {args.balance}")
 
     # split='train' only selects the (unchanged) training augmentation
-    train_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size, split='train',
+    train_cls = IMDBWIKIAugMixTrain if args.augmix else IMDBWIKI
+    if args.augmix:
+        print(f"Training inputs: AugMix-ed images (ops={args.aug_ops}, width={args.aug_width}, depth={args.aug_depth}, "
+              f"alpha={args.aug_alpha}, severity={args.aug_severity})")
+    train_dataset = train_cls(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size, split='train',
                              reweight=args.reweight, lds=args.lds, lds_kernel=args.lds_kernel, lds_ks=args.lds_ks,
                              lds_sigma=args.lds_sigma)
     val_dataset = IMDBWIKI(data_dir=args.data_dir, df=df_val, img_size=args.img_size, split='val')
@@ -323,6 +340,31 @@ def dump_predictions(loader, model, filename):
     path = os.path.join(args.store_root, args.store_name, filename)
     pd.DataFrame({'y_pred': np.concatenate(preds), 'y_true': np.concatenate(labels)}).to_csv(path, index=False)
     print(f'===> Saved predictions: {path}')
+
+
+class IMDBWIKIAugMixTrain(IMDBWIKI):
+    """IMDBWIKI split='train' with AugMix: image -> source augmentation x (Resize, RandomCrop(padding 16), horizontal
+    flip, as IMDBWIKI) -> A(x) = AugMix(x), normalised as IMDBWIKI ([.5] * 3); returns (A(x), label, weight) like IMDBWIKI."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.resize = transforms.Resize((self.img_size, self.img_size))
+        self.ops = OP_SETS[args.aug_ops]
+
+    def __getitem__(self, index):
+        index = index % len(self.df)
+        row = self.df.iloc[index]
+        rng = np.random.default_rng(int(torch.randint(0, 2 ** 31 - 1, (1,))))   # differs per worker and epoch
+        img = self.resize(Image.open(os.path.join(self.data_dir, row['path'])).convert('RGB'))
+        img = crop_pad(img, 0, rng)          # RandomCrop(img_size, padding=16)
+        if rng.random() < 0.5:               # RandomHorizontalFlip
+            img = hflip(img, 0, rng)
+        aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
+        aug = torch.from_numpy(((aug - 0.5) / 0.5).transpose(2, 0, 1).copy())
+        label = np.asarray([row['age']]).astype('float32')
+        weight = np.asarray([self.weights[index]]).astype('float32') if self.weights is not None \
+            else np.asarray([np.float32(1.)])
+        return aug, label, weight
 
 
 def train(train_loader, model, optimizer, epoch, criterion):

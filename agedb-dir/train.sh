@@ -17,6 +17,7 @@
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
+#   AUGMIX=1 MODES=fc bash train.sh '<FBMC run folder glob>'   # Balanced MSE head on top of FBMC, AugMix-ed inputs
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
@@ -24,6 +25,7 @@ DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/
 MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
 RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
+AUGMIX="${AUGMIX:-0}"                      # 1: train on AugMix-ed images A(x) (e.g. head retraining on an FBMC checkpoint)
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
 if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
@@ -62,6 +64,7 @@ python train.py \
     --retrain "$mode" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
+    $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
     --bmse \
     --imp bni \
     --init_noise_sigma 10.0 \
