@@ -34,8 +34,8 @@
 # Do not put such a command (bash train_augmix_2stage.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2  \
-#       bash train_augmix_2stage.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2 \
+#       bash train_augmix_2stage.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*/agedb_resnet50_bmc_rrt_retrain_fc_train_bal-none_bni_10.0_0.01_balanced_metric_adam_l1_0.0001_256'
 
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here

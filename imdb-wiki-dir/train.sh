@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=IMDB_BMSE_retrain
-#SBATCH --partition=gpu-h100,gpu,defq
+#SBATCH --partition=gpu-h100,gpu,gpu-mig,defq
 #SBATCH --time=999:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -19,7 +19,7 @@
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
 #
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=fc bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2*'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=fc bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026-*'
 #   (keep it running after logout: prefix with nohup and append > log/train_local.log 2>&1 &)
 # Do not put such a command (bash train.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
@@ -66,26 +66,6 @@ fi
 # ---------- task mode: one (mode, checkpoint) per array task ----------
 read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
 echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
-# python train.py \
-#     --dataset imdb_wiki \
-#     --data_dir "$DATA_DIR" \
-#     --pretrained "$ckpt" \
-#     --retrain "$mode" \
-#     --retrain_split "$RETRAIN_SPLIT" \
-#     --balance "$BALANCE" \
-#     --bmse \
-#     --imp bmc \
-#     --init_noise_sigma 10.0 \
-#     --sigma_lr 0.01 \
-#     --optimizer adam \
-#     --lr 0.0001 \
-#     --epoch 10 \
-#     --batch_size 256 \
-#     --balanced_metric \
-#     --workers 8 \
-#     --store_name bmc_rrt
-
-
 python train.py \
     --dataset imdb_wiki \
     --data_dir "$DATA_DIR" \
@@ -93,11 +73,31 @@ python train.py \
     --retrain "$mode" \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
-    --reweight 'sqrt_inv' \
+    --bmse \
+    --imp bni \
+    --init_noise_sigma 10.0 \
+    --sigma_lr 0.01 \
     --optimizer adam \
     --lr 0.0001 \
-    --epoch 10 \
+    --epoch 30 \
     --batch_size 256 \
     --balanced_metric \
     --workers 8 \
     --store_name bmc_rrt
+
+
+# python train.py \
+#     --dataset imdb_wiki \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     --reweight 'sqrt_inv' \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 10 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt

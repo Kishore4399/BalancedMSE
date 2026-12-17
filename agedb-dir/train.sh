@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=AGEDB_BMSE_retrain
-#SBATCH --partition=gpu-h100,gpu,defq
+#SBATCH --partition=gpu-h100,gpu,gpu-mig,defq
 #SBATCH --time=999:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -13,7 +13,7 @@
 # Retrain pretrained checkpoints with fc-only and BN+fc, one Slurm array task per (checkpoint, mode).
 #
 # Pass one or more glob templates for run-folder names under CKPT_ROOT (quote them!):
-#   bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*' 'agedb_resnet50_lds_*'
+#   MODES=fc bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'
 # A template may also be an absolute path glob, e.g. '/path/to/checkpoint/imdb_wiki_resnet50_adam_*'
 #   DRY_RUN=1 bash train.sh '...'        # only list matched runs/tasks, submit nothing
 #   MAX_PARALLEL=4 bash train.sh '...'   # at most 4 tasks running at the same time
@@ -21,8 +21,8 @@
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
-MODES="${MODES:-fc bnfc}"                  # fc = last layer only, bnfc = BN + last layer
-RETRAIN_SPLIT="${RETRAIN_SPLIT:-val}"    # train / val / calib
+MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
+RETRAIN_SPLIT="${RETRAIN_SPLIT:-train}"    # train / val / calib
 BALANCE="${BALANCE:-none}"                 # none / sampler / subset (subset also needs --subset_per_bin)
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
@@ -63,7 +63,7 @@ python train.py \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     --bmse \
-    --imp bmc \
+    --imp bni \
     --init_noise_sigma 10.0 \
     --sigma_lr 0.01 \
     --optimizer adam \
