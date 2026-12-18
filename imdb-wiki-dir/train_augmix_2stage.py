@@ -82,10 +82,9 @@ parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
 parser.add_argument('--fix_fbmc_tau', action='store_true', default=False,
                     help='keep tau fixed (default: learned with the loss, as noise_sigma of Balanced MSE)')
 parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable log tau')
-parser.add_argument('--fbmc_head_alpha', type=float, default=0.,
-                    help='weight in [0, 1] of the distance along the frozen head direction w (between the predictions '
-                         'w.z) in the FBMC distance: d = (1 - a) d_feat / s_feat + a d_pred / s_pred, each term over its '
-                         'mean teacher distance of the batch; 0 = plain feature distance, 1 = prediction distance only')
+parser.add_argument('--fbmc_head_lambda', type=float, default=0.,
+                    help='per-dimension weights of the squared L2 FBMC distance from the frozen head w: '
+                         'd = sum_k (1 + lambda |w_k| / mean|w|) (a_k - c_k)^2 (0: plain squared L2; needs --fbmc_dist l2)')
 
 # training/optimization related
 parser.add_argument('--dataset', type=str, default='imdb_wiki', choices=['imdb_wiki', 'agedb'], help='dataset name')
@@ -123,7 +122,7 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                    + f'_adapt-{args.adapt}-max{args.max_steps}-eval{args.eval_every}-pat{args.patience}'
                    + f'_fbmc-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
                    + ('' if args.fix_fbmc_tau else f'-learnlog{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
-                   + (f'-head{args.fbmc_head_alpha}' if args.fbmc_head_alpha > 0 else '')
+                   + (f'-headw{args.fbmc_head_lambda}' if args.fbmc_head_lambda > 0 else '')
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
 prepare_folders(args)
@@ -264,8 +263,8 @@ def main():
           f'FBMC tau {args.fbmc_tau}' + (' (relative)' if args.fbmc_tau_relative else '')
           + (', fixed' if args.fix_fbmc_tau else f', learned as log tau (lr {args.fbmc_tau_lr})')
           + (', squared L2' if args.fbmc_dist == 'l2' else ', L1')
-          + (f', mixed with the head-direction (prediction) distance, alpha {args.fbmc_head_alpha}'
-             if args.fbmc_head_alpha > 0 else ''))
+          + (f', dimensions weighted by 1 + {args.fbmc_head_lambda} |w| / mean|w| of the head'
+             if args.fbmc_head_lambda > 0 else ''))
     # Data
     print('=====> Preparing data...')
     print(f"File (.csv): {args.dataset}.csv")
@@ -348,8 +347,8 @@ def main():
                                     pin_memory=True)
         bin_centers = load_or_fit_bin_centers(teacher, centers_loader)
     fbmc = FeatureBMCLoss(args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist, learnable=not args.fix_fbmc_tau,
-                          head_weight=teacher.module.net.linear.weight if args.fbmc_head_alpha > 0 else None,
-                          head_alpha=args.fbmc_head_alpha).cuda()
+                          head_weight=teacher.module.net.linear.weight if args.fbmc_head_lambda > 0 else None,
+                          head_lambda=args.fbmc_head_lambda).cuda()
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
         torch.optim.SGD(params, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
     if not args.fix_fbmc_tau:   # as noise_sigma of Balanced MSE: own lr
