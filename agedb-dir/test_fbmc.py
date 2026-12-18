@@ -121,3 +121,27 @@ def test_learnable_tau():
     with torch.no_grad():
         learn.log_temperature.fill_(-20.0)   # tiny tau: still positive and finite
     assert learn.tau > 0 and torch.isfinite(learn(za, zc))
+
+
+def test_head_alpha():
+    """head_alpha mixes the feature distance with the distance along the head direction w (between predictions w.z),
+    each over its mean clean-clean distance: alpha = 1 sees only predictions, 0 < alpha < 1 matches the formula,
+    and the extra gradient on za lies along w."""
+    za, zc = data()
+    w = torch.randn(1, za.size(1), dtype=torch.float64)
+    for dist in ('l2', 'l1'):
+        p = (lambda a, b: (a @ w.T - (b @ w.T).T).square()) if dist == 'l2' else \
+            (lambda a, b: (a @ w.T - (b @ w.T).T).abs())
+        f = (lambda a, b: torch.cdist(a, b).square()) if dist == 'l2' else (lambda a, b: torch.cdist(a, b, p=1))
+        off = ~torch.eye(zc.size(0), dtype=torch.bool)
+        for alpha in (0.3, 1.0):
+            loss = FeatureBMCLoss(1.0, dist=dist, head_weight=w, head_alpha=alpha).double()
+            d = alpha * p(za, zc) / p(zc, zc)[off].mean() + (1 - alpha) * f(za, zc) / f(zc, zc)[off].mean()
+            target = torch.nn.functional.cross_entropy(-d, torch.arange(za.size(0)))
+            assert torch.allclose(loss(za, zc), target, atol=1e-10)
+        # alpha = 1: moving za orthogonally to w changes nothing
+        only_pred = FeatureBMCLoss(1.0, dist=dist, head_weight=w, head_alpha=1.0).double()
+        u = torch.randn_like(za)
+        u = u - (u @ w.T) / (w @ w.T) * w
+        assert torch.allclose(only_pred(za, zc), only_pred(za + u, zc), atol=1e-10)
+    assert torch.allclose(FeatureBMCLoss(0.7, head_weight=w, head_alpha=0.)(za, zc), FeatureBMCLoss(0.7)(za, zc))
