@@ -123,15 +123,30 @@ def test_learnable_tau():
     assert learn.tau > 0 and torch.isfinite(learn(za, zc))
 
 
-
-def test_head_lambda():
-    """head_lambda weights the squared distance per dimension by v_k = 1 + lambda |w_k| / mean |w|; 0 = plain."""
-    za, zc = data()
-    w = torch.randn(1, za.size(1), dtype=torch.float64)
-    for lam in (0.5, 2.0):
-        v = 1 + lam * w.abs().reshape(-1) / w.abs().mean()
-        d = ((za[:, None, :] - zc[None, :, :]).square() * v).sum(-1)
-        target = torch.nn.functional.cross_entropy(-d / 0.7, torch.arange(za.size(0)))
-        loss = FeatureBMCLoss(0.7, head_weight=w, head_lambda=lam).double()
-        assert torch.allclose(loss(za, zc), target, atol=1e-10)
-    assert torch.allclose(FeatureBMCLoss(0.7, head_weight=w, head_lambda=0.)(za, zc), FeatureBMCLoss(0.7)(za, zc))
+def test_center_loss():
+    """CenterBMCLoss: 'batch' = BMC with the label centres (duplicated columns for equal ages), 'all' = cross-entropy
+    over all centres; labels map to the nearest training age; relative tau uses centres of different ages only."""
+    from fbmc_center_loss import CenterBMCLoss
+    g = torch.Generator().manual_seed(1)
+    ages = torch.tensor([20., 21., 23., 30.])
+    centers = torch.randn(4, 5, generator=g, dtype=torch.float64)
+    labels = torch.tensor([20., 23., 23., 22., 35.])          # 22 -> 21 (tie 21 / 23: the younger), 35 -> 30
+    idx = torch.tensor([0, 2, 2, 1, 3])
+    z = torch.randn(5, 5, generator=g, dtype=torch.float64)
+    sq = lambda a, b: (a[:, None] - b[None]).square().sum(-1)
+    for tau in (0.5, 2.0):
+        batch = CenterBMCLoss(ages, centers, tau).double()
+        assert torch.equal(batch.center_index(labels), idx)
+        t = centers[idx]
+        expected = sum(-torch.log(torch.exp(-sq(z, t)[i, i] / tau) / torch.exp(-sq(z, t)[i] / tau).sum())
+                       for i in range(5)) / 5
+        assert torch.allclose(batch(z, labels), expected, atol=1e-10)
+        every = CenterBMCLoss(ages, centers, tau, negatives='all').double()
+        assert torch.allclose(every(z, labels), torch.nn.functional.cross_entropy(-sq(z, centers) / tau, idx))
+    rel = CenterBMCLoss(ages, centers, 1.0, relative=True).double()
+    t = centers[idx]
+    diff = idx[:, None] != idx[None]
+    scale = sq(t, t)[diff].mean()
+    assert torch.allclose(rel(z, labels), torch.nn.functional.cross_entropy(-sq(z, t) / scale, torch.arange(5)))
+    learn = CenterBMCLoss(ages, centers, 0.3, learnable=True, negatives='all').double()
+    assert torch.allclose(learn(z, labels), CenterBMCLoss(ages, centers, 0.3, negatives='all').double()(z, labels))
