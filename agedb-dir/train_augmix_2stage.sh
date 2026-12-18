@@ -35,8 +35,8 @@
 # Do not put such a command (bash train_augmix_2stage.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
-#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2 \
-#       bash train_augmix_2stage.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*/agedb_resnet50_bmc_rrt_retrain_fc_train_bal-none_bni_10.0_0.01_balanced_metric_adam_l1_0.0001_256'
+#   CUDA_VISIBLE_DEVICES=0 LOCAL=1 FBMC_HEAD_LAMBDA="1 4 6" MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.1 \
+#       bash train_augmix_2stage.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'
 
 # MODES=bn MAX_STEPS=10000 EVAL_EVERY=50 PATIENCE=10 FBMC_TAU=0.2 FBMC_TAU_LR=1e-5 EXTRA="--aug_severity 1" CKPT_ROOT="/isilon/datalake/dma_research/scratch/damalab/Tools/ConR/agedb-dir/checkpoint" \
 #       bash train_augmix_2stage.sh 'agedb_resnet50_sqrt_invConR_4.0_w=1.0_adam_l1_0.00025_64_2026*'
@@ -51,7 +51,7 @@ EVAL_EVERY="${EVAL_EVERY:-50}"             # val evaluation + model selection ev
 PATIENCE="${PATIENCE:-10}"                 # early stopping: stop after PATIENCE evaluations without val bMAE improvement (0: off)
 LR="${LR:-0.001}"                         # lr of the adapted parameters (BN gamma / beta or backbone)
 FBMC_TAU="${FBMC_TAU:-0.1}"                # FBMC temperature (initial value), relative to the mean squared teacher distance
-FBMC_TAU_LR="${FBMC_TAU_LR:-2e-4}"         # lr of the learnable log tau (tau = exp(log tau))
+FBMC_TAU_LR="${FBMC_TAU_LR:-1e-5}"         # lr of the learnable log tau (tau = exp(log tau))
 FIX_FBMC_TAU="${FIX_FBMC_TAU:-0}"          # 1: tau fixed at FBMC_TAU
 FBMC_DIST="${FBMC_DIST:-l2}"               # FBMC distance: l2 (squared Euclidean) / l1
 FBMC_HEAD_LAMBDA="${FBMC_HEAD_LAMBDA:-0}"  # per-dimension weights 1 + lambda |w_k| / mean|w| of the squared L2 distance; several = one task each
