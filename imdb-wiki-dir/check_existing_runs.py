@@ -12,6 +12,7 @@ For every run folder ({val,test}_{before,after}.csv):
    isolates AugMix.
 Runs that differ only in the timestamp of the pretraining folder form one group: mean +- std, and a paired t-test and
 number of wins of the adapted model over the rescaling baseline.
+The column 'val bMAE' is the only one to use for choosing hyperparameters; all others are test metrics.
 Files: per_run.csv, summary.csv, paired.csv, movement.csv, drift.csv."""
 import argparse
 import glob
@@ -89,9 +90,10 @@ def main():
         assert np.array_equal(yt, yta) and np.array_equal(yv, yva), f'{run}: before / after are different images'
         a, b = fit_rescale(pv, yv)
         a2, b2 = fit_rescale(av, yv)
-        for name, p, ab in (('pretrained', pt, (1., 0.)), ('rescale', a * pt + b, (a, b)), ('adapted', at, (1., 0.)),
-                            ('adapted+rescale', a2 * at + b2, (a2, b2))):
-            rows.append({**key, 'model': name, 'a': ab[0], 'b': ab[1], **metrics(p, yt, counts)})
+        for name, p, v, (s, t) in (('pretrained', pt, pv, (1., 0.)), ('rescale', pt, pv, (a, b)),
+                                   ('adapted', at, av, (1., 0.)), ('adapted+rescale', at, av, (a2, b2))):
+            rows.append({**key, 'model': name, 'a': s, 'b': t,
+                         'val bMAE': metrics(s * v + t, yv, counts)['bMAE All'], **metrics(s * p + t, yt, counts)})
         for s, m in shots(yt, counts).items():
             moves.append({**key, 'shot': s, 'adapted': corr((at - pt)[m], (yt - pt)[m]),
                           'rescale': corr((a * pt + b - pt)[m], (yt - pt)[m]),
