@@ -489,11 +489,12 @@ def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, crite
     for idx in range(n_steps):
         inputs, inputs_aug, targets, weights = next(batches)
         data_time.update(time.time() - end)
+        if args.objective == 'fbmc':   # teacher first: its activations are freed before the student graph is built
+            with torch.no_grad():
+                _, feat_clean = teacher(inputs.cuda(non_blocking=True))   # z^c = f0(x), frozen teacher
         outputs, feat_aug = student(inputs_aug.cuda(non_blocking=True))   # z^a = f(A(x))
         stats = {}
         if args.objective == 'fbmc':
-            with torch.no_grad():
-                _, feat_clean = teacher(inputs.cuda(non_blocking=True))   # z^c = f0(x), frozen teacher
             loss, stats = criterion(feat_aug, feat_clean)
         else:                                                             # supervised controls, frozen head
             targets, weights = targets.cuda(non_blocking=True), weights.cuda(non_blocking=True)
