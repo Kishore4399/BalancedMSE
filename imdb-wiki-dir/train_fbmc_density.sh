@@ -1,0 +1,93 @@
+#!/bin/bash
+#SBATCH --job-name=IMDB_FBMC_DENSITY
+#SBATCH --partition=gpu-h100,gpu,defq
+#SBATCH --time=999:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=100G
+#SBATCH --output=./log/output/%x_%A_%a.log
+#SBATCH --error=./log/error/%x_%A_%a.log
+
+# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau).
+#   bash train_fbmc_density.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   DENSITIES="kde gmm class" bash train_fbmc_density.sh '...'     # one task per density
+#   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
+#   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
+#   DRY_RUN=1: only list the tasks; LOCAL=1: run here without sbatch; MAX_PARALLEL=4: at most 4 tasks at a time
+# Which runs to start, in which order: ../README_density.md
+
+CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
+DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
+OBJECTIVES="${OBJECTIVES:-fbmc}"   # fbmc / l1 / sqrt_inv / bmc; several = one task each
+DENSITIES="${DENSITIES:-kde}"      # kde / gmm / class / batch / none (fbmc only); several = one task each
+LAMBDAS="${LAMBDAS:-1}"            # weight(s) of the density term
+TAUS="${TAUS:-0.1}"                # bandwidth(s) relative to the mean squared feature distance
+GMM_K="${GMM_K:-64}"
+SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
+MAX_STEPS="${MAX_STEPS:-10000}"
+EVAL_EVERY="${EVAL_EVERY:-50}"
+PATIENCE="${PATIENCE:-10}"
+LR="${LR:-0.001}"
+EXTRA="${EXTRA:-}"
+
+# ---------- submit mode: find runs, write task list, submit an array job ----------
+if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
+    (( $# )) || { echo "usage: bash train_fbmc_density.sh '<run folder glob>' [...]"; exit 1; }
+    SCRIPT="$(realpath "$0")"
+    cd "$(dirname "$SCRIPT")" || exit 1
+    shopt -s nullglob
+    mkdir -p log/output log/error log/tasks
+    TASK_LIST="$PWD/log/tasks/tasks_$(date +%Y%m%d-%H%M%S).txt"
+    : > "$TASK_LIST"
+    for tpl in "$@"; do
+        n=0
+        [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
+        for ckpt in $pattern/ckpt.best.pth.tar; do
+            for obj in $OBJECTIVES; do
+                if [[ $obj != fbmc ]]; then echo "$obj - - - $ckpt" >> "$TASK_LIST"; continue; fi
+                for dens in $DENSITIES; do for lam in $LAMBDAS; do for tau in $TAUS; do
+                    echo "$obj $dens $lam $tau $ckpt" >> "$TASK_LIST"
+                done; done; done
+            done
+            n=$((n + 1))
+        done
+        echo "[$n runs] $tpl"
+    done
+    N=$(wc -l < "$TASK_LIST")
+    (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
+    echo "$N tasks, list: $TASK_LIST"
+    awk '{n=split($5,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s %s\n", NR-1, $1, $2, $3, $4, p[n-1]}' "$TASK_LIST"
+    [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
+    if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
+        for ((i = 0; i < N; i++)); do
+            SLURM_ARRAY_TASK_ID=$i TASK_LIST="$TASK_LIST" bash "$SCRIPT" || echo "task $i failed"
+        done
+        exit 0
+    fi
+    sbatch --array=0-$((N - 1))${MAX_PARALLEL:+%$MAX_PARALLEL} --export=ALL,TASK_LIST="$TASK_LIST" "$SCRIPT"
+    exit $?
+fi
+
+# ---------- task mode ----------
+read -r obj dens lam tau ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau ckpt=$ckpt"
+python train_fbmc_density.py \
+    --dataset imdb_wiki \
+    --data_dir "$DATA_DIR" \
+    --pretrained "$ckpt" \
+    --objective "$obj" \
+    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --gmm_k "$GMM_K" ) \
+    --select "$SELECT" \
+    --max_steps "$MAX_STEPS" \
+    --eval_every "$EVAL_EVERY" \
+    --patience "$PATIENCE" \
+    --loss l1 \
+    --balanced_metric \
+    --optimizer sgd \
+    --lr "$LR" \
+    --batch_size 256 \
+    --workers 8 \
+    --store_name density \
+    $EXTRA
