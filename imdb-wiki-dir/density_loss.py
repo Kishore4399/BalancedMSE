@@ -35,7 +35,9 @@ class DensityFBMCLoss(nn.Module):
     def log_kernels(self, za, zc=None):
         """Log of every (weighted) kernel at za [B, D] -> [B, number of kernels]; p is their sum."""
         if self.density == 'batch':
-            return -((za[:, None, :] - zc[None, :, :]) ** 2).sum(-1) / self.h
+            c = zc.mean(0)             # expanded square: [B, B] memory instead of [B, B, D]
+            z, zc = za - c, zc - c
+            return -((z ** 2).sum(1)[:, None] + (zc ** 2).sum(1)[None, :] - 2. * (z @ zc.T)) / self.h
         z = za - self.center
         if self.density == 'kde':
             return -((z ** 2).sum(1)[:, None] + self.bank_sq[None, :] - 2. * (z @ self.bank.T)) / self.h

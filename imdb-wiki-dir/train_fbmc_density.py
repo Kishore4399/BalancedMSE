@@ -392,6 +392,8 @@ def load_or_fit_bank(teacher, df_train):
         loader = DataLoader(IMDBWIKI(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
                             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
         z, y = extract_features(teacher, loader)
+        z, y = z.cpu(), y.cpu()
+        torch.cuda.empty_cache()
         tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may compute it at once
         torch.save({'z': z.half().cpu(), 'y': y.cpu()}, tmp)
         os.replace(tmp, path)
