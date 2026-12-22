@@ -29,7 +29,7 @@
 # Run directly on GPUs that are already allocated (no sbatch): add LOCAL=1, the tasks then run here one after another.
 #   CUDA_VISIBLE_DEVICES=0 LOCAL=1 FBMC_TAU=0.1 FBMC_TAU_LR=1e-5 \
 #       bash train_augmix_2stage.sh 'fomo300k_resnet18_3d_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' \
-#                      'fomo300k_resnet18_3d_adam_l1_0.00025_64_2026*'
+#                      'fomo300k_resnet18_3d_adam_l1_0.00025_64_2026*' 'fomo300k_resnet18_3d_lds_gau_5_2.0_fds_gau_5_2.0_0_1_0.9_adam_l1_0.00025_64_2026*'
 #   (keep it running after logout: prefix with nohup and append > log/train_augmix_2stage_local.log 2>&1 &)
 # Do not put such a command (bash train_augmix_2stage.sh ...) uncommented in this file: it would call itself forever.
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
@@ -107,7 +107,7 @@ python train_augmix_2stage.py \
     --optimizer sgd \
     --lr "$LR" \
     --batch_size "$BATCH_SIZE" \
-    --workers 16 \
+    --workers 8 \
     --amp \
     --store_name fbmc \
     $EXTRA

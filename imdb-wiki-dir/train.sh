@@ -24,6 +24,8 @@
 # Do not put such a command (bash train.sh ...) uncommented in this file: it would call itself forever.
 #   AUGMIX=1 MODES=fc bash train.sh '<FBMC run folder glob>'   # Balanced MSE head on top of FBMC, AugMix-ed inputs
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
+# bash train.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026-*' 'imdb_wiki_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.001_256_2026*'
+# CKPT_ROOT="/isilon/datalake/dma_research/scratch/damalab/Tools/ConR/imdb-wiki-dir/checkpoint" bash train.sh '_sqrt_inv_ConR_4.0_w=1.0_0.00025_64_2026*'
 
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"
@@ -68,6 +70,27 @@ fi
 # ---------- task mode: one (mode, checkpoint) per array task ----------
 read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
 echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
+# python train.py \
+#     --dataset imdb_wiki \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
+#     --bmse \
+#     --imp bni \
+#     --init_noise_sigma 10.0 \
+#     --sigma_lr 0.01 \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 30 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt
+
+
 python train.py \
     --dataset imdb_wiki \
     --data_dir "$DATA_DIR" \
@@ -76,31 +99,26 @@ python train.py \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
-    --bmse \
-    --imp bni \
-    --init_noise_sigma 10.0 \
-    --sigma_lr 0.01 \
     --optimizer adam \
     --lr 0.0001 \
     --epoch 30 \
     --batch_size 256 \
     --balanced_metric \
-    --workers 8 \
-    --store_name bmc_rrt
+    --workers 8
 
-
-# python train.py \
-#     --dataset imdb_wiki \
-#     --data_dir "$DATA_DIR" \
-#     --pretrained "$ckpt" \
-#     --retrain "$mode" \
-#     --retrain_split "$RETRAIN_SPLIT" \
-#     --balance "$BALANCE" \
-#     --reweight 'sqrt_inv' \
-#     --optimizer adam \
-#     --lr 0.0001 \
-#     --epoch 10 \
-#     --batch_size 256 \
-#     --balanced_metric \
-#     --workers 8 \
-#     --store_name bmc_rrt
+python train.py \
+    --dataset imdb_wiki \
+    --data_dir "$DATA_DIR" \
+    --pretrained "$ckpt" \
+    --retrain "$mode" \
+    --retrain_split "$RETRAIN_SPLIT" \
+    --balance "$BALANCE" \
+    $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
+    --lds \
+    --reweight sqrt_inv \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 30 \
+    --batch_size 256 \
+    --balanced_metric \
+    --workers 8

@@ -20,6 +20,8 @@
 #   AUGMIX=1 MODES=fc bash train.sh '<FBMC run folder glob>'   # Balanced MSE head on top of FBMC, AugMix-ed inputs
 # Each matched folder must contain ckpt.best.pth.tar; results go into a subfolder of it.
 
+# bash train.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*' 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*'
+# CKPT_ROOT="/isilon/datalake/dma_research/scratch/damalab/Tools/ConR/agedb-dir/checkpoint" bash train.sh 'agedb_resnet50_sqrt_invConR_4.0_w=1.0_adam_l1_0.00025_64_2026-*'
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/agedb-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/82bd6-main}"  # must contain agedb.csv and AgeDB/
 MODES="${MODES:-fc}"                  # fc = last layer only, bnfc = BN + last layer
@@ -57,6 +59,26 @@ fi
 # ---------- task mode: one (mode, checkpoint) per array task ----------
 read -r mode ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
 echo "Task $SLURM_ARRAY_TASK_ID: mode=$mode ckpt=$ckpt"
+# python train.py \
+#     --dataset agedb \
+#     --data_dir "$DATA_DIR" \
+#     --pretrained "$ckpt" \
+#     --retrain "$mode" \
+#     --retrain_split "$RETRAIN_SPLIT" \
+#     --balance "$BALANCE" \
+#     $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
+#     --bmse \
+#     --imp bni \
+#     --init_noise_sigma 10.0 \
+#     --sigma_lr 0.01 \
+#     --optimizer adam \
+#     --lr 0.0001 \
+#     --epoch 90 \
+#     --batch_size 256 \
+#     --balanced_metric \
+#     --workers 8 \
+#     --store_name bmc_rrt
+
 python train.py \
     --dataset agedb \
     --data_dir "$DATA_DIR" \
@@ -65,10 +87,24 @@ python train.py \
     --retrain_split "$RETRAIN_SPLIT" \
     --balance "$BALANCE" \
     $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
-    --bmse \
-    --imp bni \
-    --init_noise_sigma 10.0 \
-    --sigma_lr 0.01 \
+    --optimizer adam \
+    --lr 0.0001 \
+    --epoch 90 \
+    --batch_size 256 \
+    --balanced_metric \
+    --workers 8 \
+    --store_name bmc_rrt
+
+python train.py \
+    --dataset agedb \
+    --data_dir "$DATA_DIR" \
+    --pretrained "$ckpt" \
+    --retrain "$mode" \
+    --retrain_split "$RETRAIN_SPLIT" \
+    --balance "$BALANCE" \
+    $( [[ $AUGMIX == 1 ]] && echo --augmix ) \
+    --lds \
+    --reweight sqrt_inv \
     --optimizer adam \
     --lr 0.0001 \
     --epoch 90 \
