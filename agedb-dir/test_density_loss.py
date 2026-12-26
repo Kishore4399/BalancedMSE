@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from density_fit import bandwidth, fit_prototypes
+from density_fit import bandwidth, fit_prototypes, smooth_prototypes
 from density_loss import DensityFBMCLoss
 from fbmc_loss import FeatureBMCLoss
 
@@ -50,3 +50,18 @@ def test_bounded_for_small_lambda():
     crit = proto(2.5, 0.5)[0]
     d = torch.nn.functional.normalize(T(za) - T(zc), dim=1)
     assert crit(T(zc) + 1e3 * d, T(zc))[0] > crit(T(zc) + 1e2 * d, T(zc))[0] > crit(T(zc), T(zc))[0]
+
+
+def test_smoothing():
+    """Formula, conserved totals, isolated ages unchanged, sigma -> 0 is no smoothing."""
+    rng = np.random.default_rng(1)
+    ages = np.r_[np.repeat([30, 31, 32, 33], [50, 20, 1, 2]), 60]
+    p = fit_prototypes(rng.normal(size=(len(ages), 3)), ages)
+    s = smooth_prototypes(p, 2.)
+    assert np.isclose(s['counts'].sum(), len(ages))
+    assert np.allclose(s['counts'] @ s['means'], p['counts'] @ p['means'])
+    assert np.isclose(s['counts'][-1], 1) and np.allclose(s['means'][-1], p['means'][-1])
+    k = lambda a, b: np.exp(-(a - b) ** 2 / 8.) * (abs(a - b) <= 2)
+    w = [k(32, b) / sum(k(a, b) for a in p['ages']) * n for b, n in zip(p['ages'], p['counts'])]
+    assert np.allclose(s['means'][2], np.dot(w, p['means']) / sum(w)) and np.isclose(s['counts'][2], sum(w))
+    assert np.allclose(smooth_prototypes(p, 1e-3)['means'], p['means'])

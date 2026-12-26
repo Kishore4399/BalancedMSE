@@ -10,9 +10,10 @@
 #SBATCH --output=./log/output/%x_%A_%a.log
 #SBATCH --error=./log/error/%x_%A_%a.log
 
-# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau).
+# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing).
 #   LOCAL=1 LAMBDAS="0.05 0.1 0.2 0.5 1.0" bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
+#   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
 #   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
 #   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
@@ -25,6 +26,7 @@ OBJECTIVES="${OBJECTIVES:-fbmc}"   # fbmc / l1 / sqrt_inv / bmc; several = one t
 DENSITIES="${DENSITIES:-proto}"    # proto (the method) / batch / none (ablations; fbmc only); several = one task each
 LAMBDAS="${LAMBDAS:-0.1}"          # weight(s) of the density term, < 1
 TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
+SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
 SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
 MAX_STEPS="${MAX_STEPS:-10000}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
@@ -46,10 +48,10 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
         [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
         for ckpt in $pattern/ckpt.best.pth.tar; do
             for obj in $OBJECTIVES; do
-                if [[ $obj != fbmc ]]; then echo "$obj - - - $ckpt" >> "$TASK_LIST"; continue; fi
-                for dens in $DENSITIES; do for lam in $LAMBDAS; do for tau in $TAUS; do
-                    echo "$obj $dens $lam $tau $ckpt" >> "$TASK_LIST"
-                done; done; done
+                if [[ $obj != fbmc ]]; then echo "$obj - - - - $ckpt" >> "$TASK_LIST"; continue; fi
+                for dens in $DENSITIES; do for lam in $LAMBDAS; do for tau in $TAUS; do for sm in $SMOOTHS; do
+                    echo "$obj $dens $lam $tau $sm $ckpt" >> "$TASK_LIST"
+                done; done; done; done
             done
             n=$((n + 1))
         done
@@ -58,7 +60,7 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     N=$(wc -l < "$TASK_LIST")
     (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
     echo "$N tasks, list: $TASK_LIST"
-    awk '{n=split($5,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s %s\n", NR-1, $1, $2, $3, $4, p[n-1]}' "$TASK_LIST"
+    awk '{n=split($6,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s smooth=%-3s %s\n", NR-1, $1, $2, $3, $4, $5, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
     if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
         for ((i = 0; i < N; i++)); do
@@ -71,14 +73,14 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
 fi
 
 # ---------- task mode ----------
-read -r obj dens lam tau ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
-echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau ckpt=$ckpt"
+read -r obj dens lam tau sm ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau smooth=$sm ckpt=$ckpt"
 python train_fbmc_density.py \
     --dataset agedb \
     --data_dir "$DATA_DIR" \
     --pretrained "$ckpt" \
     --objective "$obj" \
-    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" ) \
+    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --smooth_sigma "$sm" ) \
     --select "$SELECT" \
     --max_steps "$MAX_STEPS" \
     --eval_every "$EVAL_EVERY" \

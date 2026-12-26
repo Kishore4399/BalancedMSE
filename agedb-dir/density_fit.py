@@ -21,3 +21,17 @@ def fit_prototypes(z, ages):
     for s in range(0, len(z), 8192):
         var += ((z[s:s + 8192] - mu[inv[s:s + 8192]]) ** 2).sum(0)
     return {'means': mu, 'counts': counts, 'ages': u, 'within_var': var / len(z)}
+
+
+def smooth_prototypes(p, sigma, ks=5):
+    """LDS on n_y and FDS on mu_y with one Gaussian label kernel (window of ks ages, only ages with training images):
+
+        n~_y = sum_y' k(y, y') n_y',    mu~_y = sum_y' k(y, y') n_y' mu_y' / n~_y
+
+    Unlike FDS, mu is weighted by n_y': an age with one image borrows from its neighbours, an age with many images hardly
+    changes. k is normalized over y, so sum_y n~_y = N and sum_y n~_y mu~_y do not change. An age without a neighbour in
+    the window keeps its own n_y and mu_y."""
+    x = np.abs(p['ages'][:, None] - p['ages'][None, :])
+    k = np.exp(-x ** 2 / (2. * sigma ** 2)) * (x <= ks // 2)
+    w = k / k.sum(0) * p['counts']
+    return {**p, 'counts': w.sum(1), 'means': w @ p['means'] / w.sum(1)[:, None]}

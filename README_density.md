@@ -100,6 +100,7 @@ OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 
 ```bash
 LAMBDAS="0.05 0.2 0.3 0.5" bash train_fbmc_density.sh "$L1" "$RANKSIM"          # λ=0.1 已在 3a
+SMOOTHS="0 2" bash train_fbmc_density.sh "$L1" "$RANKSIM"                       # n_y、μ_y 的 LDS / FDS 平滑，0 = 关
 TAUS="0.1 0.5 2" bash train_fbmc_density.sh "$L1" "$RANKSIM"                    # 只作附录的灵敏度分析
 for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RANKSIM"; done
 ```

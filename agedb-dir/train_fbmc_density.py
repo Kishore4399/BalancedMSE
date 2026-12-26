@@ -31,7 +31,7 @@ from resnet import resnet50
 from datasets import AgeDB
 from utils import *
 from plot_bias import plot_bias, plot_augmix_check
-from density_fit import bandwidth, fit_prototypes
+from density_fit import bandwidth, fit_prototypes, smooth_prototypes
 from density_loss import DENSITIES, DensityFBMCLoss
 from balanaced_mse import BMCLoss
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
@@ -63,6 +63,9 @@ parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l
 parser.add_argument('--density', type=str, default='proto', choices=DENSITIES, help='density of the FBMC loss')
 parser.add_argument('--fbmc_lambda', type=float, default=0.1,
                     help='weight of the density term; < 1, otherwise the features drift without bound')
+parser.add_argument('--smooth_sigma', type=float, default=0.,
+                    help='--density proto: LDS / FDS smoothing of n_y / mu_y over 5 neighbouring ages with a Gaussian '
+                         'kernel of this sigma (0: off)')
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
 parser.add_argument('--max_steps', type=int, default=10000, help='maximum number of training steps')
@@ -100,6 +103,8 @@ assert args.pretrained, 'set --pretrained: the pretrained model to adapt'
 args.resume, args.evaluate = '', False   # read by utils.prepare_folders
 assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
 USE_AUGMIX = not args.no_augmix
+if args.density != 'proto':
+    args.smooth_sigma = 0.
 if args.density == 'none':
     args.fbmc_lambda = 0.
 torch.manual_seed(args.seed)
@@ -111,7 +116,8 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                       if USE_AUGMIX else '_noaugmix')
                    + f'_{args.adapt}-max{args.max_steps}-eval{args.eval_every}-'
                    + (f'pat{args.patience}' if args.select == 'val' else 'last')
-                   + (f'_{args.density}-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
+                   + (f'_{args.density}' + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
+                      + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
                       else f'_sup-{args.objective}') + f'_seed{args.seed}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
@@ -411,6 +417,12 @@ def build_density_loss(teacher, df_train):
     eps = 2. * p['within_var'] / h     # within-age variance / (h / 2): dropped by the loss, must be << 1
     print(f'===> {len(p["counts"])} age prototypes, n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
           f'variance / (h/2): median {np.median(eps):.2g}, max {eps.max():.2g}')
+    if args.smooth_sigma > 0:
+        raw, p = p, smooth_prototypes(p, args.smooth_sigma)
+        shift = ((p['means'] - raw['means']) ** 2).sum(1) / h
+        few = raw['counts'] < 20
+        print(f'===> LDS / FDS smoothing, sigma {args.smooth_sigma:g}: ||mu~ - mu||^2 / h, mean over the ages: '
+              f'n_y < 20 {shift[few].mean() if few.any() else 0:.2g}, n_y >= 20 {shift[~few].mean():.2g}')
     if args.fbmc_lambda >= 1:
         print('===> WARNING: lambda >= 1, the features are not bounded and the result depends on early stopping')
     means, counts = (torch.tensor(p[k], dtype=torch.float32) for k in ('means', 'counts'))
