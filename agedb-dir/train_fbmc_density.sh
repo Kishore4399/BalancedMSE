@@ -11,7 +11,7 @@
 #SBATCH --error=./log/error/%x_%A_%a.log
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau).
-#   bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LAMBDAS="0.1 0.5 1.0 10.0" DENSITIES="kde" bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026-11-18-14:32:37.832580'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   DENSITIES="kde gmm class" bash train_fbmc_density.sh '...'     # one task per density
 #   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
 #   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
@@ -29,7 +29,7 @@ SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last:
 MAX_STEPS="${MAX_STEPS:-10000}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
 PATIENCE="${PATIENCE:-10}"
-LR="${LR:-0.001}"
+LR="${LR:-0.0001}"
 EXTRA="${EXTRA:-}"
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
@@ -85,7 +85,7 @@ python train_fbmc_density.py \
     --patience "$PATIENCE" \
     --loss l1 \
     --balanced_metric \
-    --optimizer sgd \
+    --optimizer adam \
     --lr "$LR" \
     --batch_size 256 \
     --workers 8 \
