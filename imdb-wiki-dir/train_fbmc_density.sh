@@ -12,7 +12,8 @@
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau).
 #   bash train_fbmc_density.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
-#   DENSITIES="kde gmm class" bash train_fbmc_density.sh '...'     # one task per density
+#   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
+#   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
 #   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
 #   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
 #   DRY_RUN=1: only list the tasks; LOCAL=1: run here without sbatch; MAX_PARALLEL=4: at most 4 tasks at a time
@@ -21,10 +22,9 @@
 CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/checkpoint}"  # a folder, no glob here
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
 OBJECTIVES="${OBJECTIVES:-fbmc}"   # fbmc / l1 / sqrt_inv / bmc; several = one task each
-DENSITIES="${DENSITIES:-kde}"      # kde / gmm / class / batch / none (fbmc only); several = one task each
-LAMBDAS="${LAMBDAS:-1}"            # weight(s) of the density term
-TAUS="${TAUS:-0.1}"                # bandwidth(s) relative to the mean squared feature distance
-GMM_K="${GMM_K:-64}"
+DENSITIES="${DENSITIES:-proto}"    # proto (the method) / batch / none (ablations; fbmc only); several = one task each
+LAMBDAS="${LAMBDAS:-0.1}"          # weight(s) of the density term, < 1
+TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
 SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
 MAX_STEPS="${MAX_STEPS:-10000}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
@@ -78,7 +78,7 @@ python train_fbmc_density.py \
     --data_dir "$DATA_DIR" \
     --pretrained "$ckpt" \
     --objective "$obj" \
-    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --gmm_k "$GMM_K" ) \
+    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" ) \
     --select "$SELECT" \
     --max_steps "$MAX_STEPS" \
     --eval_every "$EVAL_EVERY" \

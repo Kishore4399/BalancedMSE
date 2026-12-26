@@ -3,8 +3,10 @@
 Train split only. Every image gets the source augmentation -> x and AugMix -> A(x) (--no_augmix: A(x) = x). The frozen
 pretrained model f0 gives z^c = f0(x), the student z^a = f(A(x)); BN gamma / beta (--adapt bn) or the whole backbone are
 trained, the head is frozen, BN running statistics stay those of the pretrained model.
-    --objective fbmc:  L = ||z^a - z^c||^2 / h + lambda * log p(z^a),  --density kde | gmm | class | batch | none,
-                       h = --fbmc_tau * mean squared distance of the training features (fixed, computed once)
+    --objective fbmc:  L = ||z^a - z^c||^2 + lambda * log sum_y n_y exp(-||z^a - mu_y||^2), features divided by
+                       sqrt(h), h = --fbmc_tau * mean squared distance of the training features (fixed, computed once),
+                       mu_y / n_y: mean clean feature / number of training images of age y (--density proto);
+                       ablations: --density batch (minibatch features instead of prototypes), none (lambda = 0)
     --objective l1 | sqrt_inv | bmc:  same trainable parameters, inputs and selection, but a supervised loss on the
                        predictions of the frozen head (L1; L1 weighted by 1/sqrt(n_y); Balanced MSE BMC)
 The features of the clean training images are cached next to the checkpoint (feature_bank_<dataset>.pt).
@@ -29,7 +31,7 @@ from resnet import resnet50
 from datasets import IMDBWIKI
 from utils import *
 from plot_bias import plot_bias, plot_augmix_check
-from density_fit import bandwidth, fit_class_gaussians, fit_diag_gmm
+from density_fit import bandwidth, fit_prototypes
 from density_loss import DENSITIES, DensityFBMCLoss
 from balanaced_mse import BMCLoss
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
@@ -44,7 +46,7 @@ parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFo
 parser.add_argument('--balanced_metric', action='store_true', default=False,
                     help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
 parser.add_argument('--seed', type=int, default=0,
-                    help='seed of the training (torch), of the GMM init, the bank subset and the augmix check')
+                    help='seed of the training (torch) and of the augmix check')
 parser.add_argument('--select', type=str, default='val', choices=['val', 'last'],
                     help='val: best val metric + early stopping; last: the model after --max_steps (no val labels)')
 
@@ -58,10 +60,9 @@ parser.add_argument('--no_augmix', action='store_true', default=False, help='A(x
 # adaptation
 parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l1', 'sqrt_inv', 'bmc'],
                     help='fbmc, or a supervised control on the predictions of the frozen head')
-parser.add_argument('--density', type=str, default='kde', choices=DENSITIES, help='density of the FBMC loss')
-parser.add_argument('--fbmc_lambda', type=float, default=1., help='weight of the density term')
-parser.add_argument('--gmm_k', type=int, default=64, help='components of --density gmm')
-parser.add_argument('--bank_size', type=int, default=0, help='--density kde: random subset of the bank (0: all)')
+parser.add_argument('--density', type=str, default='proto', choices=DENSITIES, help='density of the FBMC loss')
+parser.add_argument('--fbmc_lambda', type=float, default=0.1,
+                    help='weight of the density term; < 1, otherwise the features drift without bound')
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
 parser.add_argument('--max_steps', type=int, default=10000, help='maximum number of training steps')
@@ -70,7 +71,7 @@ parser.add_argument('--eval_every', type=int, default=50,
 parser.add_argument('--patience', type=int, default=10,
                     help='early stopping: stop when the val metric has not improved for this many evaluations '
                          '(0: never stop early)')
-parser.add_argument('--fbmc_tau', type=float, default=0.1,
+parser.add_argument('--fbmc_tau', type=float, default=1.,
                     help='bandwidth h / mean squared distance between training features (fixed)')
 
 # training/optimization related
@@ -110,9 +111,7 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                       if USE_AUGMIX else '_noaugmix')
                    + f'_{args.adapt}-max{args.max_steps}-eval{args.eval_every}-'
                    + (f'pat{args.patience}' if args.select == 'val' else 'last')
-                   + ((f'_{args.density}' + (str(args.gmm_k) if args.density == 'gmm' else '')
-                       + (f'-n{args.bank_size}' if args.density == 'kde' and args.bank_size else '')
-                       + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}') if args.objective == 'fbmc'
+                   + (f'_{args.density}-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
                       else f'_sup-{args.objective}') + f'_seed{args.seed}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
@@ -406,19 +405,16 @@ def build_density_loss(teacher, df_train):
     z, y = load_or_fit_bank(teacher, df_train)
     h = bandwidth(z.numpy(), args.fbmc_tau)
     print(f'===> Feature bank {tuple(z.shape)}, h = {args.fbmc_tau} * {h / args.fbmc_tau:.4g} = {h:.4g}')
-    bank = mixture = None
-    if args.density == 'kde':
-        if 0 < args.bank_size < len(z):
-            z = z[torch.randperm(len(z), generator=torch.Generator().manual_seed(args.seed))[:args.bank_size]]
-        bank = z
-    elif args.density in ('gmm', 'class'):
-        fit = fit_diag_gmm(z.numpy(), args.gmm_k, seed=args.seed) if args.density == 'gmm' else \
-            fit_class_gaussians(z.numpy(), y.numpy())
-        mixture = {k: torch.tensor(fit[k], dtype=torch.float32) for k in ('weights', 'means', 'vars')}
-        print(f'===> {args.density}: {len(fit["weights"])} components, weights {fit["weights"].min():.2g} - '
-              f'{fit["weights"].max():.2g}; median over the dimensions of var / (h/2): '
-              f'{np.median(fit["vars"].mean(0)) / (h / 2):.2g}, max {fit["vars"].mean(0).max() / (h / 2):.2g}')
-    return DensityFBMCLoss(args.density, h, args.fbmc_lambda, bank=bank, mixture=mixture).cuda()
+    if args.density != 'proto':
+        return DensityFBMCLoss(args.density, h, args.fbmc_lambda).cuda()
+    p = fit_prototypes(z.numpy(), y.numpy())
+    eps = 2. * p['within_var'] / h     # within-age variance / (h / 2): dropped by the loss, must be << 1
+    print(f'===> {len(p["counts"])} age prototypes, n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
+          f'variance / (h/2): median {np.median(eps):.2g}, max {eps.max():.2g}')
+    if args.fbmc_lambda >= 1:
+        print('===> WARNING: lambda >= 1, the features are not bounded and the result depends on early stopping')
+    means, counts = (torch.tensor(p[k], dtype=torch.float32) for k in ('means', 'counts'))
+    return DensityFBMCLoss('proto', h, args.fbmc_lambda, means, counts).cuda()
 
 
 @torch.no_grad()

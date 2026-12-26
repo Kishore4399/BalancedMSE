@@ -4,11 +4,16 @@
 
 按 0 → 5 的顺序跑，每一步都写了"看什么"和"不成立怎么办"。**步骤 1、2 不需要训练，先跑完再决定要不要提交后面的任务。**
 
-loss（`density_loss.py`）：
+loss（`density_loss.py`），所有特征先除以 `sqrt(h)`：
 
 ```
-L_i = ||z_i^a - z_i^c||^2 / h  +  λ · log p(z_i^a)          h = τ × 训练特征的平均平方距离（训练前算一次，固定）
+L_i = ||z_i^a - z_i^c||^2  +  λ · log Σ_y n_y · exp(-||z_i^a - μ_y||^2)
 ```
+
+- `μ_y`、`n_y`：年龄 y 的 prototype（训练集 clean 特征的均值）和训练样本数，训练前算一次。
+- `h = τ × 训练特征的平均平方距离`，固定 τ=1，**只需要调 λ**（默认 0.1）。
+- **λ 必须小于 1**：否则两项的平方项抵消，特征会一直往外漂，结果全靠早停。看日志的 `cons`，它应该变平。
+- KDE 和 GMM 版本已删除，需要时在 commit `2aea952` 里。当时 `class` 的结果和现在的 `proto` 等价（只差可忽略的类内方差），可以直接沿用。
 
 | 文件（`agedb-dir/` 和 `imdb-wiki-dir/` 各一份） | 作用 | GPU |
 |---|---|---|
@@ -16,7 +21,7 @@ L_i = ||z_i^a - z_i^c||^2 / h  +  λ · log p(z_i^a)          h = τ × 训练�
 | `check_existing_runs.py` | 用已有 run 的 CSV 做重标定基线、配对检验、AugMix 漂移 | 否 |
 | `diagnose_shrinkage.py` | 直接测量特征是否向高密度区漂移 | 是，不训练 |
 | `train_fbmc_density.py` / `.sh` | 新 loss 和所有消融、有监督对照 | 是 |
-| `density_fit.py` | 带宽、GMM、按年龄高斯的拟合 | 被调用 |
+| `density_fit.py` | 带宽和年龄 prototype | 被调用 |
 
 以下命令以 AgeDB 为例，在 `agedb-dir/` 里跑；IMDB 在 `imdb-wiki-dir/` 里换成对应的文件夹名。先设好：
 
@@ -74,39 +79,37 @@ python diagnose_shrinkage.py --pretrained "$CKPT_ROOT/$L1/ckpt.best.pth.tar" "$C
 ## 3. 核心消融（先只跑 AgeDB）
 
 ```bash
-# 3a 密度项是否必要：λ=0 就是纯 AugMix 一致性
-DENSITIES="none batch kde" bash train_fbmc_density.sh "$L1" "$RANKSIM"
+# 3a 主方法，以及密度项是否必要（none：λ=0，纯 AugMix 一致性）
+DENSITIES="proto none batch" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 # 3b AugMix 是否必要
-DENSITIES="kde" EXTRA="--no_augmix" bash train_fbmc_density.sh "$L1" "$RANKSIM"
+EXTRA="--no_augmix" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 # 3c 增益是否只来自"调 BN + AugMix"：同样的参数和输入，换成有监督 loss
 OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 ```
 
 | 对比 | 需要的结果 | 支持的结论 |
 |---|---|---|
-| kde vs none | kde 更好 | 起作用的是密度修正 |
-| kde vs batch | kde 不差于 batch | 全局密度估计合理（batch ≈ 现在的 FBMC，区别是 h 全局且固定） |
-| kde vs kde + `--no_augmix` | 有 AugMix 更好 | 不确定性是必要的（叙事 C 的关键；这是第一次单独去掉 AugMix） |
-| kde vs l1 / sqrt_inv / bmc | kde 更好或持平 | 不用训练标签也能达到 |
+| proto vs none | proto 更好 | 起作用的是密度修正 |
+| proto vs batch | proto 不差于 batch | 用全局的年龄 prototype 估计密度是合理的 |
+| proto vs proto + `--no_augmix` | 有 AugMix 更好 | 不确定性是必要的 |
+| proto vs l1 / sqrt_inv / bmc | proto 更好或持平 | loss 里不用每张图的标签也能达到 |
 
-有监督 loss 的梯度尺度和 FBMC 不同，只用一个 lr 不公平：3c 至少再跑 `LR=1e-4` 和 `LR=1e-2`，按 val 选。
+有监督 loss 的梯度尺度不同，3c 要多试几个 `LR`，按 val 选。
 
-## 4. 密度估计方式和超参
+## 4. 超参
 
 ```bash
-DENSITIES="gmm class" bash train_fbmc_density.sh "$L1" "$RANKSIM"               # 和 3a 的 kde 比；class 用了标签
-TAUS="0.02 0.05 0.2 0.5" bash train_fbmc_density.sh "$L1" "$RANKSIM"            # τ=0.1 已在 3a
-LAMBDAS="0.5 1.5 2" bash train_fbmc_density.sh "$L1" "$RANKSIM"                 # λ=0、1 已在 3a
+LAMBDAS="0.05 0.2 0.3 0.5" bash train_fbmc_density.sh "$L1" "$RANKSIM"          # λ=0.1 已在 3a
+TAUS="0.1 0.5 2" bash train_fbmc_density.sh "$L1" "$RANKSIM"                    # 只作附录的灵敏度分析
 for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RANKSIM"; done
 ```
 
-- **τ=0.1 时三种密度可能差不多**：h/2 加在每一维上，它等于 0.1 × 所有维度方差之和，通常远大于单独一维的方差，GMM 自己的 σ_k 会被盖住。日志里 `median ... var / (h/2)` 打印了这个比值；远小于 1 时，要在更小的 τ 上才比得出差别。
-- λ 和 τ 都**只按 val 选**，不看 test。
+λ **只按 val bMAE 选**，不看 test。
 
 ## 5. 主表和补充
 
-1. 用步骤 3、4 按 val 选出的一套设置，跑 AgeDB / IMDB × L1 / RankSim / ConR，全部 5 个 run。IMDB 显存不够时加 `EXTRA="--bank_size 32000"`。
-2. 不用 val 标签的版本：`SELECT=last MAX_STEPS=<固定步数>`。只有这个版本才能写"完全不用标签"；步数在 AgeDB 上定好，直接用到 IMDB。
+1. 用按 val 选出的 λ，跑 AgeDB / IMDB × L1 / RankSim / ConR，全部 5 个 run。
+2. 不用 val 标签选模型的版本：`SELECT=last MAX_STEPS=<固定步数>`；步数在 AgeDB 上定好，直接用到 IMDB。
 3. 对新结果再跑一遍步骤 1 的脚本，把 glob 换成 `"$CKPT_ROOT/$L1/*_density_*"`，得到带 std 的表和配对检验。
 4. 仍缺的基线：Dist Loss、ConR 的 RRT + SqrtInv。
 5. 第三个数据集（FOMO300K）：等 AgeDB 上步骤 3 成立后再移植新 loss。
@@ -115,5 +118,5 @@ for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RA
 
 - 特征库缓存在 checkpoint 旁边的 `feature_bank_<dataset>.pt`（float16；IMDB 每个约 0.8 GB）。换了训练 split 或 checkpoint 要删掉重算。
 - 每次运行的输出和 `train_augmix_2stage.py` 相同，`assert.ipynb` 可以直接读。
-- 日志里的 `cons`、`logp`、`n_eff` 分别是一致性项、密度项、有效样本数。不同密度的 loss 数值差一个常数，不能互相比较。
+- 日志里的 `cons`、`logp`、`n_eff` 分别是一致性项、密度项、有效 prototype 数。`logp` 不超过 log N（AgeDB 约 9.4）。
 - `n_runs = 5` 时配对 t 检验的功效有限，同时报告差值和胜场数。
