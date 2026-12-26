@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=AGEDB_FBMC_DENSITY
 #SBATCH --partition=gpu-h100,gpu,defq
-#SBATCH --time=999:00:00
+#SBATCH --time=999:00:00 
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=1
@@ -11,7 +11,7 @@
 #SBATCH --error=./log/error/%x_%A_%a.log
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau).
-#   bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026-11-18-14:32:37.832580'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LOCAL=1 LAMBDAS="0.05 0.1 0.2 0.5 1.0" bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
 #   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
