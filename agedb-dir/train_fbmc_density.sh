@@ -14,6 +14,7 @@
 #   LOCAL=1 LAMBDAS="0.05 0.1 0.2 0.5 1.0" bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
+#   AGE_RANGE="3 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
 #   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
 #   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
 #   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
@@ -27,6 +28,7 @@ DENSITIES="${DENSITIES:-proto}"    # proto (the method) / batch / none (ablation
 LAMBDAS="${LAMBDAS:-0.1}"          # weight(s) of the density term, < 1
 TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
 SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
+AGE_RANGE="${AGE_RANGE:-}"          # e.g. "3 99": ages outside share the first / last prototype (proto only), empty = off
 SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
 MAX_STEPS="${MAX_STEPS:-10000}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
@@ -80,7 +82,7 @@ python train_fbmc_density.py \
     --data_dir "$DATA_DIR" \
     --pretrained "$ckpt" \
     --objective "$obj" \
-    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --smooth_sigma "$sm" ) \
+    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --smooth_sigma "$sm" ${AGE_RANGE:+--age_range $AGE_RANGE} ) \
     --select "$SELECT" \
     --max_steps "$MAX_STEPS" \
     --eval_every "$EVAL_EVERY" \

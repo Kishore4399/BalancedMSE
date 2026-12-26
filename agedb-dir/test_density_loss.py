@@ -65,3 +65,10 @@ def test_smoothing():
     w = [k(32, b) / sum(k(a, b) for a in p['ages']) * n for b, n in zip(p['ages'], p['counts'])]
     assert np.allclose(s['means'][2], np.dot(w, p['means']) / sum(w)) and np.isclose(s['counts'][2], sum(w))
     assert np.allclose(smooth_prototypes(p, 1e-3)['means'], p['means'])
+
+
+def test_age_range():
+    z, ages = np.random.default_rng(2).normal(size=(8, 3)), np.array([0, 2, 3, 50, 50, 99, 140, 186])
+    p = fit_prototypes(z, ages, (3, 99))
+    assert p['ages'].tolist() == [3, 50, 99] and p['counts'].tolist() == [3, 2, 3]
+    assert np.allclose(p['means'], [z[:3].mean(0), z[3:5].mean(0), z[5:].mean(0)])

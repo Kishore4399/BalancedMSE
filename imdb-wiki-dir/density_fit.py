@@ -8,10 +8,13 @@ def bandwidth(z, tau):
     return float(tau * 2. * np.asarray(z, dtype=np.float64).var(0).sum())
 
 
-def fit_prototypes(z, ages):
+def fit_prototypes(z, ages, age_range=None):
     """One prototype per (integer) training age: 'means' mu_y [K, D], 'counts' n_y [K], 'ages' [K], and 'within_var'
-    [D], the pooled within-age variance s^2 (not used by the loss, which drops it: s^2 << h / 2)."""
+    [D], the pooled within-age variance s^2 (not used by the loss, which drops it: s^2 << h / 2).
+    age_range (lo, hi): as in FDS, ages < lo count as lo and ages > hi as hi (None: every age is its own class)."""
     z, ages = np.asarray(z, dtype=np.float64), np.round(np.asarray(ages)).astype(int)
+    if age_range:
+        ages = ages.clip(*age_range)
     u, inv = np.unique(ages, return_inverse=True)
     counts = np.bincount(inv)
     mu = np.zeros((len(u), z.shape[1]))

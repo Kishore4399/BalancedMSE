@@ -63,6 +63,9 @@ parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l
 parser.add_argument('--density', type=str, default='proto', choices=DENSITIES, help='density of the FBMC loss')
 parser.add_argument('--fbmc_lambda', type=float, default=0.1,
                     help='weight of the density term; < 1, otherwise the features drift without bound')
+parser.add_argument('--age_range', type=int, nargs=2, default=None, metavar=('LO', 'HI'),
+                    help='--density proto: ages < LO / > HI share the prototype of LO / HI, as the FDS buckets '
+                         '(3 99 on this dataset); only for the prototypes, never for the metrics (default: off)')
 parser.add_argument('--smooth_sigma', type=float, default=0.,
                     help='--density proto: LDS / FDS smoothing of n_y / mu_y over 5 neighbouring ages with a Gaussian '
                          'kernel of this sigma (0: off)')
@@ -104,7 +107,8 @@ args.resume, args.evaluate = '', False   # read by utils.prepare_folders
 assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
 USE_AUGMIX = not args.no_augmix
 if args.density != 'proto':
-    args.smooth_sigma = 0.
+    args.smooth_sigma, args.age_range = 0., None
+assert args.age_range is None or args.age_range[0] < args.age_range[1]
 if args.density == 'none':
     args.fbmc_lambda = 0.
 torch.manual_seed(args.seed)
@@ -116,7 +120,8 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                       if USE_AUGMIX else '_noaugmix')
                    + f'_{args.adapt}-max{args.max_steps}-eval{args.eval_every}-'
                    + (f'pat{args.patience}' if args.select == 'val' else 'last')
-                   + (f'_{args.density}' + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
+                   + (f'_{args.density}' + (f'-r{args.age_range[0]}-{args.age_range[1]}' if args.age_range else '')
+                      + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
                       + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
                       else f'_sup-{args.objective}') + f'_seed{args.seed}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
@@ -413,9 +418,9 @@ def build_density_loss(teacher, df_train):
     print(f'===> Feature bank {tuple(z.shape)}, h = {args.fbmc_tau} * {h / args.fbmc_tau:.4g} = {h:.4g}')
     if args.density != 'proto':
         return DensityFBMCLoss(args.density, h, args.fbmc_lambda).cuda()
-    p = fit_prototypes(z.numpy(), y.numpy())
+    p = fit_prototypes(z.numpy(), y.numpy(), args.age_range)
     eps = 2. * p['within_var'] / h     # within-age variance / (h / 2): dropped by the loss, must be << 1
-    print(f'===> {len(p["counts"])} age prototypes, n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
+    print(f'===> {len(p["counts"])} age prototypes ({p["ages"].min()} - {p["ages"].max()}), n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
           f'variance / (h/2): median {np.median(eps):.2g}, max {eps.max():.2g}')
     if args.smooth_sigma > 0:
         raw, p = p, smooth_prototypes(p, args.smooth_sigma)
