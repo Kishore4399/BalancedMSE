@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=AGEDB_FBMC_DENSITY
-#SBATCH --partition=gpu-h100,gpu,defq
+#SBATCH --partition=gpu-h100,gpu,gpu-mig,defq
 #SBATCH --time=999:00:00 
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -11,7 +11,7 @@
 #SBATCH --error=./log/error/%x_%A_%a.log
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing).
-#   LOCAL=1 LAMBDAS="0.05 0.1 0.2 0.5 1.0" bash train_fbmc_density.sh 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LOCAL=1 LAMBDAS="0.05 0.1 0.2 0.3 0.4 0.5 0.6" SMOOTHS=2 AGE_RANGE="3 99" bash train_fbmc_density.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   AGE_RANGE="3 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
@@ -33,7 +33,7 @@ SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last:
 MAX_STEPS="${MAX_STEPS:-10000}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
 PATIENCE="${PATIENCE:-10}"
-LR="${LR:-0.0001}"
+LR="${LR:-0.001}"
 EXTRA="${EXTRA:-}"
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
@@ -89,7 +89,7 @@ python train_fbmc_density.py \
     --patience "$PATIENCE" \
     --loss l1 \
     --balanced_metric \
-    --optimizer adam \
+    --optimizer sgd \
     --lr "$LR" \
     --batch_size 256 \
     --workers 8 \
