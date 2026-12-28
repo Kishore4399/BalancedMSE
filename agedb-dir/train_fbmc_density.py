@@ -496,7 +496,9 @@ def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, crite
     meters = {k: AverageMeter(k, ':.4g') for k in (('cons', 'logp', 'n_eff') if args.objective == 'fbmc' else ())}
     progress = ProgressMeter(n_steps, [batch_time, data_time, losses, *meters.values()],
                              prefix=f"Adapt steps {step0}-{step0 + n_steps}/{total}: ")
-    bn_eval(model)
+    # bn_eval(model)
+    model.train()   # train mode: BN running stats are updated, but the head is frozen (requires_grad=False)
+    
     student = nn.DataParallel(WithFeatures(model.module))   # shares the parameters of model
     end = time.time()
     for idx in range(n_steps):
