@@ -5,13 +5,13 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=16
 #SBATCH --mem=100G
 #SBATCH --output=./log/output/%x_%A_%a.log
 #SBATCH --error=./log/error/%x_%A_%a.log
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing).
-#   bash train_fbmc_density.sh 'imdb_wiki_resnet50_adam_l1_0.001_256_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LOCAL=1 LAMBDAS=0.2 SMOOTHS=2 AGE_RANGE="0 99" bash train_fbmc_density.sh 'imdb_wiki_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.001_256_2026*' 'imdb_wiki_resnet50_adam_l1_0.001_256_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   AGE_RANGE="0 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
@@ -25,15 +25,15 @@ CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/rank
 DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/imdb-wiki-dir/data}"  # must contain imdb_wiki.csv and the images
 OBJECTIVES="${OBJECTIVES:-fbmc}"   # fbmc / l1 / sqrt_inv / bmc; several = one task each
 DENSITIES="${DENSITIES:-proto}"    # proto (the method) / batch / none (ablations; fbmc only); several = one task each
-LAMBDAS="${LAMBDAS:-0.1}"          # weight(s) of the density term, < 1
+LAMBDAS="${LAMBDAS:-0.2}"          # weight(s) of the density term, < 1
 TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
 SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
 AGE_RANGE="${AGE_RANGE:-}"          # e.g. "0 99": ages outside share the first / last prototype (proto only), empty = off
 SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
-MAX_STEPS="${MAX_STEPS:-10000}"
-EVAL_EVERY="${EVAL_EVERY:-50}"
+MAX_STEPS="${MAX_STEPS:-1000000}"
+EVAL_EVERY="${EVAL_EVERY:-500}"
 PATIENCE="${PATIENCE:-10}"
-LR="${LR:-0.001}"
+LR="${LR:-1e-5}"
 EXTRA="${EXTRA:-}"
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
@@ -79,6 +79,7 @@ read -r obj dens lam tau sm ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TA
 echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau smooth=$sm ckpt=$ckpt"
 python train_fbmc_density.py \
     --dataset imdb_wiki \
+    --adapt backbone \
     --data_dir "$DATA_DIR" \
     --pretrained "$ckpt" \
     --objective "$obj" \
@@ -89,9 +90,9 @@ python train_fbmc_density.py \
     --patience "$PATIENCE" \
     --loss l1 \
     --balanced_metric \
-    --optimizer sgd \
+    --optimizer adam \
     --lr "$LR" \
     --batch_size 256 \
     --workers 8 \
-    --store_name density \
+    --store_name densityAll \
     $EXTRA
