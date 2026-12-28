@@ -2,7 +2,7 @@
 
 Train split only. Every image gets the source augmentation -> x and AugMix -> A(x) (--no_augmix: A(x) = x). The frozen
 pretrained model f0 gives z^c = f0(x), the student z^a = f(A(x)); BN gamma / beta (--adapt bn) or the whole backbone are
-trained, the head is frozen, BN running statistics stay those of the pretrained model.
+trained, the head is frozen, BN layers are in training mode (their running statistics follow A(x)).
     --objective fbmc:  L = ||z^a - z^c||^2 + lambda * log sum_y n_y exp(-||z^a - mu_y||^2), features divided by
                        sqrt(h), h = --fbmc_tau * mean squared distance of the training features (fixed, computed once),
                        mu_y / n_y: mean clean feature / number of training images of age y (--density proto);
@@ -10,7 +10,8 @@ trained, the head is frozen, BN running statistics stay those of the pretrained 
     --objective l1 | sqrt_inv | bmc:  same trainable parameters, inputs and selection, but a supervised loss on the
                        predictions of the frozen head (L1; L1 weighted by 1/sqrt(n_y); Balanced MSE BMC)
 The features of the clean training images are cached next to the checkpoint (feature_bank_<dataset>.pt).
---select val: best val bMAE + early stopping; --select last: exactly --max_steps steps, val labels unused.
+--epoch epochs, step lr decay (--schedule, --lr_gamma), no early stopping. --select val: the epoch with the best val
+bMAE; --select last: the last epoch, val labels unused.
 Outputs as train_augmix_2stage.py ({split}_before/after.csv, test_metrics_*.csv, augmix_check*).
 """
 import copy
@@ -44,11 +45,11 @@ os.environ["KMP_WARNINGS"] = "FALSE"
 
 parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 parser.add_argument('--balanced_metric', action='store_true', default=False,
-                    help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
+                    help='model selection on the balanced metric (bMAE with --loss l1)')
 parser.add_argument('--seed', type=int, default=0,
                     help='seed of the training (torch) and of the augmix check')
 parser.add_argument('--select', type=str, default='val', choices=['val', 'last'],
-                    help='val: best val metric + early stopping; last: the model after --max_steps (no val labels)')
+                    help='val: the epoch with the best val metric; last: the model after the last epoch (no val labels)')
 
 # AugMix (defaults of the AugMix paper / augmix_ops)
 parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_SETS), help='AugMix operation set')
@@ -71,12 +72,9 @@ parser.add_argument('--smooth_sigma', type=float, default=0.,
                          'kernel of this sigma (0: off)')
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
-parser.add_argument('--max_steps', type=int, default=10000, help='maximum number of training steps')
-parser.add_argument('--eval_every', type=int, default=50,
-                    help='val evaluation + model selection every N steps (and at the last step)')
-parser.add_argument('--patience', type=int, default=10,
-                    help='early stopping: stop when the val metric has not improved for this many evaluations '
-                         '(0: never stop early)')
+parser.add_argument('--epoch', type=int, default=90, help='number of epochs')
+parser.add_argument('--schedule', type=int, nargs='*', default=[60, 80], help='multiply the lr by --lr_gamma here')
+parser.add_argument('--lr_gamma', type=float, default=0.1, help='lr decay factor at every --schedule epoch')
 parser.add_argument('--fbmc_tau', type=float, default=1.,
                     help='bandwidth h / mean squared distance between training features (fixed)')
 
@@ -104,7 +102,7 @@ args, unknown = parser.parse_known_args()
 
 assert args.pretrained, 'set --pretrained: the pretrained model to adapt'
 args.resume, args.evaluate = '', False   # read by utils.prepare_folders
-assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
+assert args.epoch > 0 and args.lr_gamma > 0
 USE_AUGMIX = not args.no_augmix
 if args.density != 'proto':
     args.smooth_sigma, args.age_range = 0., None
@@ -118,8 +116,8 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                    + ('_balanced_metric' if args.balanced_metric else '')
                    + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
                       if USE_AUGMIX else '_noaugmix')
-                   + f'_{args.adapt}-max{args.max_steps}-eval{args.eval_every}-'
-                   + (f'pat{args.patience}' if args.select == 'val' else 'last')
+                   + f'_{args.adapt}-ep{args.epoch}' + ''.join(f'-{m}' for m in args.schedule) + f'-g{args.lr_gamma:g}'
+                   + ('' if args.select == 'val' else '-last')
                    + (f'_{args.density}' + (f'-r{args.age_range[0]}-{args.age_range[1]}' if args.age_range else '')
                       + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
                       + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
@@ -257,7 +255,7 @@ def main():
         print(f"Use GPU: {args.gpu} for training")
 
     print(f'=====> {augmix_setting()}' if USE_AUGMIX else '=====> No AugMix: the student sees x')
-    print(f'=====> objective={args.objective}, adapt={args.adapt} (head frozen), at most {args.max_steps} steps, '
+    print(f'=====> objective={args.objective}, adapt={args.adapt} (head frozen), {args.epoch} epochs, '
           f'select={args.select}, lr {args.lr}')
     # Data
     print('=====> Preparing data...')
@@ -332,14 +330,15 @@ def main():
         optimizer.add_param_group({'params': [criterion.noise_sigma], 'lr': 1e-2, 'weight_decay': 0.,
                                    'name': 'noise_sigma'})
 
-    total, every = args.max_steps, args.eval_every
-    print(f'===> At most {total} steps ({total / len(train_loader):.2f} epochs of {len(train_loader)} steps), '
-          f'val evaluation + model selection every {every} steps, patience {args.patience} evaluations')
-    best_loss, bad_evals, batches, step = 1e5, 0, cycle(train_loader), 0
-    while step < total:
-        n = min(every, total - step)
-        train_loss, stats = train_adapt(batches, n, model, teacher, optimizer, step, total, criterion)
-        step += n
+    print(f'===> {args.epoch} epochs of {len(train_loader)} steps, lr {args.lr} * {args.lr_gamma} at epochs '
+          f'{args.schedule}, val evaluation + model selection after every epoch, no early stopping')
+    best_loss = 1e5
+    for epoch in range(args.epoch):
+        lr = args.lr * args.lr_gamma ** sum(epoch >= m for m in args.schedule)
+        for group in optimizer.param_groups:
+            if group.get('name') != 'noise_sigma':   # own constant lr, as train.py
+                group['lr'] = lr
+        train_loss, stats = train_adapt(train_loader, model, teacher, optimizer, epoch, criterion)
         # model selection as train.py, with the pretrained head on the adapted features
         val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
                                                                                 train_labels=train_labels)
@@ -347,32 +346,26 @@ def main():
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
         is_best = args.select == 'last' or loss_metric < best_loss   # last: always keep the newest
-        best_loss = min(loss_metric, best_loss)
-        bad_evals = 0 if is_best else bad_evals + 1
-        save_checkpoint(args, {'step': step, 'epoch': step / len(train_loader), 'model': args.model,
-                               'best_loss': best_loss, 'state_dict': model.state_dict(),
-                               'optimizer': optimizer.state_dict(), **stats}, is_best)
-        print(f"[step {step}/{total}] loss [{train_loss:.4f}] {stats}; val: L1 [{val_loss_l1:.4f}], "
-              f"bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}; best {best_loss:.4f}; "
-              f"no improvement for {bad_evals}/{args.patience} evaluations")
-        tb_logger.log_value('train_loss', train_loss, step)
-        tb_logger.log_value('val_l1', val_loss_l1, step)
-        tb_logger.log_value('val_bmae', mean_L1, step)
+        best_loss = float(min(loss_metric, best_loss))   # not a numpy scalar: torch >= 2.6 refuses to load it
+        save_checkpoint(args, {'epoch': epoch + 1, 'model': args.model, 'best_loss': best_loss,
+                               'state_dict': model.state_dict(), 'optimizer': optimizer.state_dict(), **stats}, is_best)
+        print(f"[epoch {epoch + 1}/{args.epoch}] lr {lr:g}, loss [{train_loss:.4f}] {stats}; val: L1 "
+              f"[{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}; best {best_loss:.4f}")
+        tb_logger.log_value('lr', lr, epoch + 1)
+        tb_logger.log_value('train_loss', train_loss, epoch + 1)
+        tb_logger.log_value('val_l1', val_loss_l1, epoch + 1)
+        tb_logger.log_value('val_bmae', mean_L1, epoch + 1)
         for k, v in stats.items():
-            tb_logger.log_value(k, v, step)
-        if args.select == 'val' and args.patience and bad_evals >= args.patience:
-            print(f"===> Early stopping at step {step}: no val improvement for {args.patience} evaluations "
-                  f"({args.patience * every} steps)")
-            break
+            tb_logger.log_value(k, v, epoch + 1)
 
     # test with the selected checkpoint
     print("=" * 120)
     best = torch.load(f"{args.store_root}/{args.store_name}/ckpt.best.pth.tar")
     model.load_state_dict(best['state_dict'])
-    print(f"Loaded best model: step {best['step']}, best val loss {best['best_loss']:.4f}")
+    print(f"Loaded best model: epoch {best['epoch']}, best val loss {best['best_loss']:.4f}")
     test_loss_mse, test_loss_l1, test_loss_gmean, mean_MSE, mean_L1 = validate(test_loader, model,
                                                                                train_labels=train_labels, prefix='Test')
-    save_test_metrics('after', step=best['step'], stopped_at=step, **{k: best[k] for k in stats})
+    save_test_metrics('after', epoch=best['epoch'], **{k: best[k] for k in stats})
     print(f"Test loss: bMSE [{mean_MSE:.4f}], bMAE [{mean_L1:.4f}], MSE [{test_loss_mse:.4f}], "
           f"L1 [{test_loss_l1:.4f}], G-Mean [{test_loss_gmean:.4f}]")
     for split, loader in dump_loaders.items():
@@ -429,7 +422,7 @@ def build_density_loss(teacher, df_train):
         print(f'===> LDS / FDS smoothing, sigma {args.smooth_sigma:g}: ||mu~ - mu||^2 / h, mean over the ages: '
               f'n_y < 20 {shift[few].mean() if few.any() else 0:.2g}, n_y >= 20 {shift[~few].mean():.2g}')
     if args.fbmc_lambda >= 1:
-        print('===> WARNING: lambda >= 1, the features are not bounded and the result depends on early stopping')
+        print('===> WARNING: lambda >= 1, the features are not bounded and the result depends on the selected epoch')
     means, counts = (torch.tensor(p[k], dtype=torch.float32) for k in ('means', 'counts'))
     return DensityFBMCLoss('proto', h, args.fbmc_lambda, means, counts).cuda()
 
@@ -481,28 +474,18 @@ def bn_eval(model):
             m.eval()
 
 
-def cycle(loader):
-    """Endless batches: a new pass over the loader (new shuffle) whenever one ends."""
-    while True:
-        for batch in loader:
-            yield batch
-
-
-def train_adapt(batches, n_steps, model, teacher, optimizer, step0, total, criterion):
-    """n_steps steps; returns the mean loss and the mean of the loss statistics (cons, logp, n_eff; fbmc only)."""
+def train_adapt(train_loader, model, teacher, optimizer, epoch, criterion):
+    """One epoch; returns the mean loss and the mean of the loss statistics (cons, logp, n_eff; fbmc only)."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
     losses = AverageMeter('Loss', ':.4f')
     meters = {k: AverageMeter(k, ':.4g') for k in (('cons', 'logp', 'n_eff') if args.objective == 'fbmc' else ())}
-    progress = ProgressMeter(n_steps, [batch_time, data_time, losses, *meters.values()],
-                             prefix=f"Adapt steps {step0}-{step0 + n_steps}/{total}: ")
-    # bn_eval(model)
-    model.train()   # train mode: BN running stats are updated, but the head is frozen (requires_grad=False)
-    
+    progress = ProgressMeter(len(train_loader), [batch_time, data_time, losses, *meters.values()],
+                             prefix=f"Epoch [{epoch + 1}/{args.epoch}]: ")
+    model.train()   # BN uses the batch statistics and updates its running statistics; bn_eval(model): frozen ones
     student = nn.DataParallel(WithFeatures(model.module))   # shares the parameters of model
     end = time.time()
-    for idx in range(n_steps):
-        inputs, inputs_aug, targets, weights = next(batches)
+    for idx, (inputs, inputs_aug, targets, weights) in enumerate(train_loader):
         data_time.update(time.time() - end)
         if args.objective == 'fbmc':   # teacher first: its activations are freed before the student graph is built
             with torch.no_grad():
@@ -630,8 +613,8 @@ def print_test_comparison():
     if 'after' in stages and 'before' in stages:
         table.loc['diff: adapted - pretrained'] = table.loc[stages['after']] - table.loc[stages['before']]
     extra = ', '.join(f"{r['stage']}: " + ', '.join(f'{k} {r[k]:.5g}' if isinstance(r[k], float) else f'{k} {r[k]}'
-                                                     for k in ('step', 'stopped_at', 'n_eff') if k in r)
-                      for r in TEST_ROWS if any(k in r for k in ('step', 'stopped_at', 'n_eff')))
+                                                     for k in ('epoch', 'n_eff') if k in r)
+                      for r in TEST_ROWS if any(k in r for k in ('epoch', 'n_eff')))
     print('=' * 120)
     print('Test results: pretrained vs adapted (lower is better; diff < 0 = adapted better)')
     with pd.option_context('display.width', 200, 'display.max_columns', None):

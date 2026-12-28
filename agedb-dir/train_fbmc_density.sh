@@ -10,7 +10,7 @@
 #SBATCH --output=./log/output/%x_%A_%a.log
 #SBATCH --error=./log/error/%x_%A_%a.log
 
-# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing).
+# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing, lr gamma).
 #   LOCAL=1 LAMBDAS="0.1 0.2 0.3 0.4 0.5 1.0" SMOOTHS=2 AGE_RANGE="3 99" bash train_fbmc_density.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
@@ -29,10 +29,10 @@ LAMBDAS="${LAMBDAS:-0.2}"          # weight(s) of the density term, < 1
 TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
 SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
 AGE_RANGE="${AGE_RANGE:-}"          # e.g. "3 99": ages outside share the first / last prototype (proto only), empty = off
-SELECT="${SELECT:-val}"            # val: best val bMAE + early stopping / last: the model after MAX_STEPS
-MAX_STEPS="${MAX_STEPS:-10000}"
-EVAL_EVERY="${EVAL_EVERY:-50}"
-PATIENCE="${PATIENCE:-20}"
+SELECT="${SELECT:-val}"            # val: the epoch with the best val bMAE / last: the last epoch
+EPOCH="${EPOCH:-90}"
+SCHEDULE="${SCHEDULE:-60 80}"        # epochs at which the lr is multiplied by LR_GAMMAS
+LR_GAMMAS="${LR_GAMMAS:-0.1}"      # e.g. "0.1 0.5"; several = one task each
 LR="${LR:-1e-5}"
 EXTRA="${EXTRA:-}"
 
@@ -49,12 +49,12 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
         n=0
         [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
         for ckpt in $pattern/ckpt.best.pth.tar; do
-            for obj in $OBJECTIVES; do
-                if [[ $obj != fbmc ]]; then echo "$obj - - - - $ckpt" >> "$TASK_LIST"; continue; fi
+            for gam in $LR_GAMMAS; do for obj in $OBJECTIVES; do
+                if [[ $obj != fbmc ]]; then echo "$obj - - - - $gam $ckpt" >> "$TASK_LIST"; continue; fi
                 for dens in $DENSITIES; do for lam in $LAMBDAS; do for tau in $TAUS; do for sm in $SMOOTHS; do
-                    echo "$obj $dens $lam $tau $sm $ckpt" >> "$TASK_LIST"
+                    echo "$obj $dens $lam $tau $sm $gam $ckpt" >> "$TASK_LIST"
                 done; done; done; done
-            done
+            done; done
             n=$((n + 1))
         done
         echo "[$n runs] $tpl"
@@ -62,7 +62,7 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
     N=$(wc -l < "$TASK_LIST")
     (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
     echo "$N tasks, list: $TASK_LIST"
-    awk '{n=split($6,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s smooth=%-3s %s\n", NR-1, $1, $2, $3, $4, $5, p[n-1]}' "$TASK_LIST"
+    awk '{n=split($7,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s smooth=%-3s gamma=%-4s %s\n", NR-1, $1, $2, $3, $4, $5, $6, p[n-1]}' "$TASK_LIST"
     [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
     if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
         for ((i = 0; i < N; i++)); do
@@ -75,8 +75,8 @@ if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
 fi
 
 # ---------- task mode ----------
-read -r obj dens lam tau sm ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
-echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau smooth=$sm ckpt=$ckpt"
+read -r obj dens lam tau sm gam ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau smooth=$sm gamma=$gam ckpt=$ckpt"
 python train_fbmc_density.py \
     --dataset agedb \
     --adapt backbone \
@@ -85,9 +85,9 @@ python train_fbmc_density.py \
     --objective "$obj" \
     $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --smooth_sigma "$sm" ${AGE_RANGE:+--age_range $AGE_RANGE} ) \
     --select "$SELECT" \
-    --max_steps "$MAX_STEPS" \
-    --eval_every "$EVAL_EVERY" \
-    --patience "$PATIENCE" \
+    --epoch "$EPOCH" \
+    --schedule $SCHEDULE \
+    --lr_gamma "$gam" \
     --loss l1 \
     --balanced_metric \
     --optimizer adam \

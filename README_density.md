@@ -111,7 +111,7 @@ for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RA
 ## 5. 主表和补充
 
 1. 用按 val 选出的 λ，跑 AgeDB / IMDB × L1 / RankSim / ConR，全部 5 个 run。
-2. 不用 val 标签选模型的版本：`SELECT=last MAX_STEPS=<固定步数>`；步数在 AgeDB 上定好，直接用到 IMDB。
+2. 不用 val 标签选模型的版本：`SELECT=last`，直接用最后一个 epoch。
 3. 对新结果再跑一遍步骤 1 的脚本，把 glob 换成 `"$CKPT_ROOT/$L1/*_density_*"`，得到带 std 的表和配对检验。
 4. 仍缺的基线：Dist Loss、ConR 的 RRT + SqrtInv。
 5. 第三个数据集（FOMO300K）：等 AgeDB 上步骤 3 成立后再移植新 loss。
