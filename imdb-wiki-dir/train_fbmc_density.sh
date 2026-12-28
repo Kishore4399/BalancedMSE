@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=IMDB_FBMC_DENSITY
-#SBATCH --partition=gpu-h100,gpu,defq
+#SBATCH --partition=gpu-h100,gpu,gpu-mig,defq
 #SBATCH --time=999:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -12,6 +12,7 @@
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing, lr gamma).
 #   LOCAL=1 LAMBDAS=0.2 SMOOTHS=2 AGE_RANGE="0 99" bash train_fbmc_density.sh 'imdb_wiki_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.001_256_2026*' 'imdb_wiki_resnet50_adam_l1_0.001_256_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+# LAMBDAS=0.2 SMOOTHS=2 AGE_RANGE="0 99" CKPT_ROOT="/isilon/datalake/dma_research/scratch/damalab/Tools/ConR/imdb-wiki-dir/checkpoint" bash train_fbmc_density.sh '_sqrt_inv_ConR_4.0_w=1.0_0.00025_64_2026-*' 
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   AGE_RANGE="0 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
@@ -30,10 +31,10 @@ TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared f
 SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
 AGE_RANGE="${AGE_RANGE:-}"          # e.g. "0 99": ages outside share the first / last prototype (proto only), empty = off
 SELECT="${SELECT:-val}"            # val: the epoch with the best val bMAE / last: the last epoch
-EPOCH="${EPOCH:-90}"
+EPOCH="${EPOCH:-30}"
 SCHEDULE="${SCHEDULE:-60 80}"        # epochs at which the lr is multiplied by LR_GAMMAS
 LR_GAMMAS="${LR_GAMMAS:-0.1}"      # e.g. "0.1 0.5"; several = one task each
-LR="${LR:-1e-5}"
+LR="${LR:-1e-4}"
 EXTRA="${EXTRA:-}"
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------

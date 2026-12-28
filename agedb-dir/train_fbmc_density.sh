@@ -12,6 +12,7 @@
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing, lr gamma).
 #   LOCAL=1 LAMBDAS="0.1 0.2 0.3 0.4 0.5 1.0" SMOOTHS=2 AGE_RANGE="3 99" bash train_fbmc_density.sh 'agedb_resnet50_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*' 'agedb_resnet50_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LOCAL=1 LAMBDAS=0.2 LR=1e-4 SMOOTHS=2 AGE_RANGE="3 99" CKPT_ROOT="/isilon/datalake/dma_research/scratch/damalab/Tools/ConR/agedb-dir/checkpoint" bash train_fbmc_density.sh 'agedb_resnet50_sqrt_invConR_4.0_w=1.0_adam_l1_0.00025_64_2026-*'
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   AGE_RANGE="3 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
@@ -33,7 +34,7 @@ SELECT="${SELECT:-val}"            # val: the epoch with the best val bMAE / las
 EPOCH="${EPOCH:-90}"
 SCHEDULE="${SCHEDULE:-60 80}"        # epochs at which the lr is multiplied by LR_GAMMAS
 LR_GAMMAS="${LR_GAMMAS:-0.1}"      # e.g. "0.1 0.5"; several = one task each
-LR="${LR:-1e-5}"
+LR="${LR:-1e-4}"
 EXTRA="${EXTRA:-}"
 
 # ---------- submit mode: find runs, write task list, submit an array job ----------
