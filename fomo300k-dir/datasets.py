@@ -2,7 +2,7 @@
 # FOMO300K-DIR datasets (3D T1w MRI, brain age) for the BalancedMSE / FBMC scripts.
 # FOMO300K is the dataset of ../../RankSim fomo300k-dir/datasets.py (same preprocessing cache, same light source
 # augmentation), without the pytorch_lightning data modules, plus get_bucket_info (Balanced MSE BNI), a seedable
-# source augmentation and the AugMix variants used by train.py / train_augmix_2stage.py / train_fbmc_center.py.
+# source augmentation and the AugMix variants used by train.py / train_fbmc_density.py.
 ########################################################################################
 import os
 import logging

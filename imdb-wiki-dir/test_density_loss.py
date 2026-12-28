@@ -4,7 +4,6 @@ import torch
 
 from density_fit import bandwidth, fit_prototypes, merge_ages, prototype_bandwidth, smooth_prototypes
 from density_loss import DensityFBMCLoss
-from fbmc_loss import FeatureBMCLoss
 
 T = lambda a: torch.tensor(np.asarray(a), dtype=torch.float64)
 
@@ -27,7 +26,8 @@ def test_bandwidth():
 def test_batch_is_fbmc():
     _, za, zc, _ = data()
     loss, _ = DensityFBMCLoss('batch', 0.7, 1.)(T(za), T(zc))
-    assert torch.allclose(loss, FeatureBMCLoss(0.7)(T(za), T(zc)))
+    logits = -((za[:, None] - zc[None]) ** 2).sum(-1) / 0.7        # Balanced MSE (BMC) between the features
+    assert torch.allclose(loss, torch.nn.functional.cross_entropy(T(logits), torch.arange(len(za))))
 
 
 def test_proto_formula():

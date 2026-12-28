@@ -12,10 +12,10 @@ L_i = ||z_i^a - z_i^c||^2  +  λ · log Σ_y n_y · exp(-||z_i^a - μ_y||^2)
 
 - `μ_y`、`n_y`：年龄 y 的 prototype（训练集 clean 特征的均值）和训练样本数，训练前算一次。
 - `h = τ × 训练特征的平均平方距离`，固定 τ=1，**只需要调 λ**（默认 0.1）。
-- **λ 必须小于 1**：否则两项的平方项抵消，特征会一直往外漂，结果全靠早停。看日志的 `cons`，它应该变平。
+- **λ 必须小于 1**：否则两项的平方项抵消，特征会一直往外漂，结果全靠选中的 epoch。看日志的 `cons`，它应该变平。
 - KDE 和 GMM 版本已删除，需要时在 commit `2aea952` 里。当时 `class` 的结果和现在的 `proto` 等价（只差可忽略的类内方差），可以直接沿用。
 
-| 文件（`agedb-dir/` 和 `imdb-wiki-dir/` 各一份） | 作用 | GPU |
+| 文件（三个数据集各一份；`diagnose_shrinkage.py` 只有 2D 的两个） | 作用 | GPU |
 |---|---|---|
 | `test_density_loss.py` | loss 的单元测试 | 否 |
 | `check_existing_runs.py` | 用已有 run 的 CSV 做重标定基线、配对检验、AugMix 漂移 | 否 |
@@ -37,7 +37,7 @@ ConR 的 checkpoint 在另一个目录，跑时把 `CKPT_ROOT` 换掉。
 ## 0. 单元测试
 
 ```bash
-python -m pytest test_density_loss.py test_fbmc.py -q
+python -m pytest test_density_loss.py -q
 ```
 
 不通过就不要往下跑。
@@ -83,7 +83,7 @@ python diagnose_shrinkage.py --pretrained "$CKPT_ROOT/$L1/ckpt.best.pth.tar" "$C
 DENSITIES="proto none batch" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 # 3b AugMix 是否必要
 EXTRA="--no_augmix" bash train_fbmc_density.sh "$L1" "$RANKSIM"
-# 3c 增益是否只来自"调 BN + AugMix"：同样的参数和输入，换成有监督 loss
+# 3c 增益是否只来自"训练 backbone + AugMix"：同样的参数和输入，换成有监督 loss
 OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 ```
 
@@ -114,11 +114,11 @@ for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RA
 2. 不用 val 标签选模型的版本：`SELECT=last`，直接用最后一个 epoch。
 3. 对新结果再跑一遍步骤 1 的脚本，把 glob 换成 `"$CKPT_ROOT/$L1/*_density_*"`，得到带 std 的表和配对检验。
 4. 仍缺的基线：Dist Loss、ConR 的 RRT + SqrtInv。
-5. 第三个数据集（FOMO300K）：等 AgeDB 上步骤 3 成立后再移植新 loss。
+5. 第三个数据集（FOMO300K）：在 `fomo300k-dir/` 里跑 `train_fbmc_density.sh`，用法相同，不需要 `AGE_RANGE`。
 
 ## 说明
 
 - 每个 checkpoint 第一次跑时遍历一遍训练集，把 prototype 存到旁边的 `prototypes_<dataset>.npz`，之后直接读取；换了权重或训练 split 会自动重算。旧的 `feature_bank_<dataset>.pt` 会被自动利用，生成 npz 后可以删掉。
-- 每次运行的输出和 `train_augmix_2stage.py` 相同，`assert.ipynb` 可以直接读。
+- 每次运行的输出 CSV 格式和之前相同，`assert.ipynb` 可以直接读。
 - 日志里的 `cons`、`logp`、`n_eff` 分别是一致性项、密度项、有效 prototype 数。`logp` 不超过 log N（AgeDB 约 9.4）。
 - `n_runs = 5` 时配对 t 检验的功效有限，同时报告差值和胜场数。

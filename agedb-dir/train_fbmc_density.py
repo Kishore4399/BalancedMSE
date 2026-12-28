@@ -1,4 +1,4 @@
-"""FBMC with an explicit density term (see density_loss.py), and the supervised BN-only controls.
+"""FBMC with an explicit density term (see density_loss.py), and supervised controls on the same parameters.
 
 Train split only. Every image gets the source augmentation -> x and AugMix -> A(x) (--no_augmix: A(x) = x). The frozen
 pretrained model f0 gives z^c = f0(x), the student z^a = f(A(x)); BN gamma / beta (--adapt bn) or the whole backbone are
@@ -12,7 +12,7 @@ trained, the head is frozen, BN layers are in training mode (their running stati
 The prototypes are saved next to the checkpoint (prototypes_<dataset>.npz): only its first run passes over the train set.
 --epoch epochs, step lr decay (--schedule, --lr_gamma), no early stopping. --select val: the epoch with the best val
 bMAE; --select last: the last epoch, val labels unused.
-Outputs as train_augmix_2stage.py ({split}_before/after.csv, test_metrics_*.csv, augmix_check*).
+Outputs: {split}_before/after.csv, test_metrics_*.csv, augmix_check*.
 """
 import copy
 import hashlib

@@ -1,0 +1,101 @@
+#!/bin/bash
+#SBATCH --job-name=FOMO_FBMC_DENSITY
+#SBATCH --partition=gpu-h100,gpu,gpu-mig,defq
+#SBATCH --time=999:00:00 
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=100G
+#SBATCH --output=./log/output/%x_%A_%a.log
+#SBATCH --error=./log/error/%x_%A_%a.log
+
+# train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing, lr gamma).
+#   LAMBDAS=0.2 SMOOTHS=2 bash train_fbmc_density.sh 'fomo300k_resnet18_3d_adam_l1_0.00025_64_2026*' 'fomo300k_resnet18_3d_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
+#   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
+#   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
+#   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised controls, same trainable parameters
+#   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
+#   DRY_RUN=1: only list the tasks; LOCAL=1: run here without sbatch; MAX_PARALLEL=4: at most 4 tasks at a time
+# Which runs to start, in which order: ../README_density.md
+
+CKPT_ROOT="${CKPT_ROOT:-/isilon/datalake/dma_research/scratch/damalab/Tools/ranksim-imbalanced-regression/fomo300k-dir/checkpoint}"  # a folder, no glob here
+DATA_DIR="${DATA_DIR:-/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/FOMO300K/npy_96x96x96}"  # preprocessed .npy cache
+CSV_PATH="${CSV_PATH:-./data/fomo300k.csv}"   # split CSV (the data_split.csv of a --calib_frac pretraining run wins)
+BATCH_SIZE="${BATCH_SIZE:-64}"     # 3D volumes: 64 per batch (as the pretraining)
+OBJECTIVES="${OBJECTIVES:-fbmc}"   # fbmc / l1 / sqrt_inv / bmc; several = one task each
+DENSITIES="${DENSITIES:-proto}"    # proto (the method) / batch / none (ablations; fbmc only); several = one task each
+LAMBDAS="${LAMBDAS:-0.2}"          # weight(s) of the density term, < 1
+TAUS="${TAUS:-1}"                  # bandwidth(s) relative to the mean squared feature distance (fixed: 1)
+SMOOTHS="${SMOOTHS:-0}"            # sigma(s) of the LDS / FDS smoothing of n_y / mu_y (proto only), 0 = off
+AGE_RANGE="${AGE_RANGE:-}"          # not needed here (training ages 3 - 89); "LO HI": ages outside share the first / last prototype
+SELECT="${SELECT:-val}"            # val: the epoch with the best val bMAE / last: the last epoch
+EPOCH="${EPOCH:-30}"               # 371 steps per epoch at batch 64
+SCHEDULE="${SCHEDULE:-20 27}"        # epochs at which the lr is multiplied by LR_GAMMAS
+LR_GAMMAS="${LR_GAMMAS:-0.1}"      # e.g. "0.1 0.5"; several = one task each
+LR="${LR:-1e-4}"
+EXTRA="${EXTRA:-}"
+
+# ---------- submit mode: find runs, write task list, submit an array job ----------
+if [[ -z $SLURM_ARRAY_TASK_ID ]]; then
+    (( $# )) || { echo "usage: bash train_fbmc_density.sh '<run folder glob>' [...]"; exit 1; }
+    SCRIPT="$(realpath "$0")"
+    cd "$(dirname "$SCRIPT")" || exit 1
+    shopt -s nullglob
+    mkdir -p log/output log/error log/tasks
+    TASK_LIST="$PWD/log/tasks/tasks_$(date +%Y%m%d-%H%M%S).txt"
+    : > "$TASK_LIST"
+    for tpl in "$@"; do
+        n=0
+        [[ $tpl == /* ]] && pattern=$tpl || pattern="$CKPT_ROOT/$tpl"   # absolute glob or relative to CKPT_ROOT
+        for ckpt in $pattern/ckpt.best.pth.tar; do
+            for gam in $LR_GAMMAS; do for obj in $OBJECTIVES; do
+                if [[ $obj != fbmc ]]; then echo "$obj - - - - $gam $ckpt" >> "$TASK_LIST"; continue; fi
+                for dens in $DENSITIES; do for lam in $LAMBDAS; do for tau in $TAUS; do for sm in $SMOOTHS; do
+                    echo "$obj $dens $lam $tau $sm $gam $ckpt" >> "$TASK_LIST"
+                done; done; done; done
+            done; done
+            n=$((n + 1))
+        done
+        echo "[$n runs] $tpl"
+    done
+    N=$(wc -l < "$TASK_LIST")
+    (( N )) || { echo "No checkpoints matched (CKPT_ROOT=$CKPT_ROOT)"; rm -f "$TASK_LIST"; exit 1; }
+    echo "$N tasks, list: $TASK_LIST"
+    awk '{n=split($7,p,"/"); printf "  %3d  %-8s density=%-5s lambda=%-4s tau=%-5s smooth=%-3s gamma=%-4s %s\n", NR-1, $1, $2, $3, $4, $5, $6, p[n-1]}' "$TASK_LIST"
+    [[ -n $DRY_RUN ]] && { rm -f "$TASK_LIST"; exit 0; }
+    if [[ -n $LOCAL ]]; then   # already on a GPU node (srun / salloc / workstation): run the tasks here, one after another
+        for ((i = 0; i < N; i++)); do
+            SLURM_ARRAY_TASK_ID=$i TASK_LIST="$TASK_LIST" bash "$SCRIPT" || echo "task $i failed"
+        done
+        exit 0
+    fi
+    sbatch --array=0-$((N - 1))${MAX_PARALLEL:+%$MAX_PARALLEL} --export=ALL,TASK_LIST="$TASK_LIST" "$SCRIPT"
+    exit $?
+fi
+
+# ---------- task mode ----------
+read -r obj dens lam tau sm gam ckpt < <(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$TASK_LIST")
+echo "Task $SLURM_ARRAY_TASK_ID: objective=$obj density=$dens lambda=$lam tau=$tau smooth=$sm gamma=$gam ckpt=$ckpt"
+python train_fbmc_density.py \
+    --dataset fomo300k \
+    --adapt backbone \
+    --data_dir "$DATA_DIR" \
+    --csv_path "$CSV_PATH" \
+    --pretrained "$ckpt" \
+    --objective "$obj" \
+    $( [[ $obj == fbmc ]] && echo --density "$dens" --fbmc_lambda "$lam" --fbmc_tau "$tau" --smooth_sigma "$sm" ${AGE_RANGE:+--age_range $AGE_RANGE} ) \
+    --select "$SELECT" \
+    --epoch "$EPOCH" \
+    --schedule $SCHEDULE \
+    --lr_gamma "$gam" \
+    --loss l1 \
+    --balanced_metric \
+    --optimizer adam \
+    --lr "$LR" \
+    --batch_size "$BATCH_SIZE" \
+    --workers 8 \
+    --amp \
+    --store_name densityAll \
+    $EXTRA

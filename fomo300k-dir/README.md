@@ -1,4 +1,4 @@
-# FOMO300K-DIR (3D brain MRI age): head retraining and FBMC
+# FOMO300K-DIR (3D brain MRI age): head retraining and density-corrected FBMC
 
 Same scripts as `../agedb-dir` for the 3D T1w MRI brain-age benchmark of the RankSim repo
 (`RankSim/fomo300k-dir`, branch `calib-split`), where the source models are pretrained (L1, SQINV+LDS+FDS,
@@ -19,9 +19,8 @@ SQINV+RankSim, ...). Everything here starts from those checkpoints.
 | script | what | launcher |
 |---|---|---|
 | `train.py` | head retraining: RRT, RRT + SqrtInv, RRT + LDS, Balanced MSE (BNI); `--augmix` for a head on an FBMC backbone | `train.sh` (`METHODS="none sqinv lds bmse"`) |
-| `train_augmix_2stage.py` | FBMC: BN γ/β adapted on AugMix-ed volumes towards the frozen teacher feature of the same volume, head frozen | `train_augmix_2stage.sh` |
-| `train_fbmc_center.py` | FBMC with label-centre targets (mean teacher feature per training age), `FBMC_NEGATIVES` batch / all | `train_fbmc_center.sh` |
-| `eval_head_swap.py` | FBMC backbone + Balanced MSE head, no training | — |
+| `train_fbmc_density.py` | the method: backbone adapted on AugMix-ed volumes with the density-corrected FBMC loss, head frozen; ablations and supervised controls | `train_fbmc_density.sh` |
+| `check_existing_runs.py` | mean ± std tables and paired tests from the run folders | — |
 
 All launchers take glob templates of pretraining run folders under `CKPT_ROOT`
 (`.../ranksim-imbalanced-regression/fomo300k-dir/checkpoint` by default), one Slurm array task per checkpoint
@@ -32,11 +31,10 @@ AgeDB (`test_metrics_before/after.csv`, `test_metrics_compare.csv`, `{split}_bef
 ```bash
 DRY_RUN=1 bash train.sh 'fomo300k_resnet18_3d_*_2026*'                       # check what matches
 METHODS="none sqinv lds bmse" bash train.sh 'fomo300k_resnet18_3d_*_2026*'    # head-retraining baselines
-FBMC_TAU=0.1 FBMC_TAU_LR=1e-5 bash train_augmix_2stage.sh 'fomo300k_resnet18_3d_*_2026*'
-FBMC_NEGATIVES="batch all" bash train_fbmc_center.sh 'fomo300k_resnet18_3d_*_2026*'
+LAMBDAS=0.2 SMOOTHS=2 bash train_fbmc_density.sh 'fomo300k_resnet18_3d_*_2026*'   # the method, 30 epochs, lr x0.1 at 20 / 27
 ```
 
-Before training, `train_augmix_2stage.py` saves `augmix_check.png` (pretrained model on clean vs AugMix-ed
+Before training, `train_fbmc_density.py` saves `augmix_check.png` (pretrained model on clean vs AugMix-ed
 volumes per age): check that the AugMix setting does not shift the predictions of some ages (blur / anisotropy can
 make a brain look older; use `EXTRA="--aug_ops mri_safe"` then).
 
@@ -44,6 +42,6 @@ make a brain look older; use `EXTRA="--aug_ops mri_safe"` then).
 
 ```bash
 python test_augmix3d.py                    # 3D AugMix on a synthetic phantom (numpy only)
-python -m pytest test_fbmc.py -q           # FBMC losses (torch)
+python -m pytest test_density_loss.py -q   # loss and prototypes (torch)
 python visualize_augmix3d.py --csv ./data/fomo300k.csv --data_dir ${DATA_DIR} --n 2 --out augmix3d.png
 ```

@@ -1,127 +1,51 @@
-# Balanced MSE
-Code for the paper:
+# Density-corrected FBMC for deep imbalanced regression
 
-**[Balanced MSE for Imbalanced Visual Regression](https://arxiv.org/abs/2203.16427)**  
-Jiawei Ren, Mingyuan Zhang, Cunjun Yu, Ziwei Liu
-
-CVPR 2022 (**Oral**)
-
-<div align="left">
-  <img src="figures/intro.png" width="500px" />
-</div>
-
-## News
-- **[07/28/2022]** We have released the code of IHMR in [MMHuman3d](https://github.com/open-mmlab/mmhuman3d)
-- **[04/27/2022]** We have released the code for the [Synthetic Benchmark](./synthetic_benchmark), including **multi-dimensional Balanced MSE** and visualizations!
-- **[03/31/2022]** Code release, with an [interactive demo](https://huggingface.co/spaces/jiawei011/Demo-Balanced-MSE) and a [hands-on tutorial](https://colab.research.google.com/github/jiawei-ren/BalancedMSE/blob/main/tutorial/balanced_mse.ipynb).
-
-## Live Demo
-
-Check out our [live demo](https://huggingface.co/spaces/jiawei011/Demo-Balanced-MSE) in the Hugging Face :hugs: space!
-
-<div align="left">
-  <img src="figures/regress.gif" width="300px" />
-</div>
-
-## Tutorial
-
-We provide a minimal working example of Balanced MSE using the BMC implementation on a small-scale dataset, 
-[Boston Housing dataset](https://www.cs.toronto.edu/~delve/data/boston/bostonDetail.html). 
-
-<p class="aligncenter">
-    <a href="https://colab.research.google.com/github/jiawei-ren/BalancedMSE/blob/main/tutorial/balanced_mse.ipynb" target="_parent">
-        <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/>
-    </a> 
-</p>
-
-The notebook is developed on top of [Deep Imbalanced Regression (DIR) Tutorial](https://github.com/YyzHarry/imbalanced-regression/tree/main/tutorial),
-we thank the authors for their amazing tutorial!
-
-## Quick Preview
-A code snippet of the Balanced MSE loss is shown below. We use the BMC implementation for demonstration,
-BMC does not require any label prior beforehand.
-
-### One-dimensional Balanced MSE
-```python
-def bmc_loss(pred, target, noise_var):
-    """Compute the Balanced MSE Loss (BMC) between `pred` and the ground truth `targets`.
-    Args:
-      pred: A float tensor of size [batch, 1].
-      target: A float tensor of size [batch, 1].
-      noise_var: A float number or tensor.
-    Returns:
-      loss: A float tensor. Balanced MSE Loss.
-    """
-    logits = - (pred - target.T).pow(2) / (2 * noise_var)   # logit size: [batch, batch]
-    loss = F.cross_entropy(logits, torch.arange(pred.shape[0]))     # contrastive-like loss
-    loss = loss * (2 * noise_var).detach()  # optional: restore the loss scale, 'detach' when noise is learnable 
-
-    return loss
-```
-`noise_var` is a one-dimensional hyper-parameter. `noise_var` can be optionally optimized in training:
-```python
-class BMCLoss(_Loss):
-    def __init__(self, init_noise_sigma):
-        super(BMCLoss, self).__init__()
-        self.noise_sigma = torch.nn.Parameter(torch.tensor(init_noise_sigma))
-
-    def forward(self, pred, target):
-        noise_var = self.noise_sigma ** 2
-        return bmc_loss(pred, target, noise_var)
-
-criterion = BMCLoss(init_noise_sigma)
-optimizer.add_param_group({'params': criterion.noise_sigma, 'lr': sigma_lr, 'name': 'noise_sigma'})
+Adaptation of a pretrained age regressor: the head stays frozen, the backbone is trained on AugMix-ed training images with
 
 ```
-### Multi-dimensional Balanced MSE
-The multi-dimensional implementation is compatible with the 1-D version.
-```python
-from torch.distributions import MultivariateNormal as MVN
-
-def bmc_loss_md(pred, target, noise_var):
-    """Compute the Multidimensional Balanced MSE Loss (BMC) between `pred` and the ground truth `targets`.
-    Args:
-      pred: A float tensor of size [batch, d].
-      target: A float tensor of size [batch, d].
-      noise_var: A float number or tensor.
-    Returns:
-      loss: A float tensor. Balanced MSE Loss.
-    """
-    I = torch.eye(pred.shape[-1])
-    logits = MVN(pred.unsqueeze(1), noise_var*I).log_prob(target.unsqueeze(0))  # logit size: [batch, batch]
-    loss = F.cross_entropy(logits, torch.arange(pred.shape[0]))     # contrastive-like loss
-    loss = loss * (2 * noise_var).detach()  # optional: restore the loss scale, 'detach' when noise is learnable 
-    
-    return loss
+L_i = ||z_i^a - z_i^c||^2 + lambda * log sum_y n_y exp(-||z_i^a - mu_y||^2)
 ```
-`noise_var` is still a one-dimensional hyper-parameter and can be optionally learned in training.
 
-## Run Experiments
+`z^a`: student feature of the augmented image, `z^c`: feature of the clean image from the frozen pretrained model,
+`mu_y` / `n_y`: mean clean feature / number of the training images of age `y`. All features are divided by `sqrt(h)`,
+`h` = mean squared distance between two training features. The only hyper-parameter is `lambda` (< 1).
 
-Please go into the sub-folder to run experiments.
+## Layout
 
-- [Synthetic Benchmark](./synthetic_benchmark)
-- [IMDB-WIKI-DIR](./imdb-wiki-dir)
-- [NYUD2-DIR](./nyud2-dir)
+| folder | dataset | model |
+|---|---|---|
+| `agedb-dir` | AgeDB-DIR | ResNet-50 |
+| `imdb-wiki-dir` | IMDB-WIKI-DIR | ResNet-50 |
+| `fomo300k-dir` | FOMO300K-DIR (3D T1w MRI) | 3D ResNet-18 |
+| `nyud2-dir` | NYUD2-DIR, unchanged from Balanced MSE, not used by the method | ResNet-50 |
 
-As for IHMR, we have released our code and pretrained models in [MMHuman3d](https://github.com/open-mmlab/mmhuman3d)
+Files with the same role in the first three folders:
 
-## Citation
-```bib
-@inproceedings{ren2021bmse,
-  title={Balanced MSE for Imbalanced Visual Regression},
-  author={Ren, Jiawei and Zhang, Mingyuan and Yu, Cunjun and Liu, Ziwei},
-  booktitle={Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition},
-  year={2022}
-}
+| file | what |
+|---|---|
+| `train_fbmc_density.py` / `.sh` | **the method**, its ablations and the supervised controls |
+| `density_loss.py`, `density_fit.py` | loss; prototypes, bandwidth, smoothing |
+| `augmix_ops.py` (`augmix3d_ops.py`) | AugMix operations |
+| `train.py` / `.sh`, `balanaced_mse.py`, `loss.py`, `preprocess_gmm.py` | baselines: head retraining (RRT, SqrtInv, LDS, Balanced MSE) |
+| `datasets.py`, `resnet.py`, `fds.py`, `utils.py`, `plot_bias.py` | shared code |
+| `check_existing_runs.py`, `diagnose_shrinkage.py` (2D only) | tables with paired tests from the run folders; shrinkage diagnosis |
+| `test_density_loss.py` | unit tests |
+
+## Run
+
+Launchers take globs of pretraining run folders under `CKPT_ROOT`. `DRY_RUN=1` lists the tasks, `LOCAL=1` runs without
+`sbatch`.
+
+```bash
+cd agedb-dir     && LAMBDAS=0.2 SMOOTHS=2 AGE_RANGE="3 99" bash train_fbmc_density.sh '<run folder glob>'
+cd imdb-wiki-dir && LAMBDAS=0.2 SMOOTHS=2 AGE_RANGE="0 99" bash train_fbmc_density.sh '<run folder glob>'
+cd fomo300k-dir  && LAMBDAS=0.2 SMOOTHS=2                  bash train_fbmc_density.sh '<run folder glob>'
 ```
+
+Experiment plan: [README_density.md](README_density.md). Earlier variants (FBMC with a minibatch density, label-centre
+targets, head swap) are in the branch `augmix` and in the history of this branch before the clean-up (commit `7323528`).
 
 ## Acknowledgment
 
-This work is supported by NTU NAP, MOE AcRF Tier 2 (T2EP20221-0033), the National Research Foundation, Singapore under its AI Singapore Programme, and under the RIE2020 Industry Alignment Fund – Industry Collabo- ration Projects (IAF-ICP) Funding Initiative, as well as cash and in-kind contribution from the industry partner(s).
-
-The code is developed on top of [Delving into Deep Imbalanced Regression](https://github.com/YyzHarry/imbalanced-regression).
-
-
-
-
+Based on [Balanced MSE](https://github.com/jiawei-ren/BalancedMSE) (Ren et al., CVPR 2022) and
+[Delving into Deep Imbalanced Regression](https://github.com/YyzHarry/imbalanced-regression); see `LICENSE`.

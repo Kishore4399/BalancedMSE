@@ -1,25 +1,24 @@
-"""FBMC with label-centre targets (FBMC-center): adaptation of a pretrained age regressor where every AugMix-ed
-training image is pulled towards the feature centre of its age instead of the teacher feature of the same image.
+"""FOMO300K-DIR version of ../agedb-dir/train_fbmc_density.py (3D T1w MRI, brain age): 3D ResNet-18 of RankSim
+fomo300k-dir, 3D AugMix of augmix3d_ops.py (--aug_ops mri, --aug_rotate), split CSV --csv_path, --amp (bf16 / fp16).
 
-Before training, the bin centres are computed once per pretrained checkpoint (and cached next to it as
-fbmc_bin_centers_<dataset>.pt, shared with train_augmix_2stage.py): c_y = mean frozen-teacher (pretrained, eval mode)
-feature of the clean training images (eval transform) of age y. No teacher forward pass during training. Only BN
-gamma / beta (--adapt bn) or the whole backbone (--adapt backbone) are trained; the pretrained head stays frozen.
-The student maps A(x) (source augmentation + AugMix) to z = f(A(x)) and
-    --fbmc_negatives batch (default): L = -1/B sum_i log [ exp(-d(z_i, c_{y_i}) / tau) / sum_j exp(-d(z_i, c_{y_j}) / tau) ]
-        (j over the batch: Balanced MSE's BMC with c_y in place of y; the denominator weights every centre by its
-        count in the batch, i.e. the training prior),
-    --fbmc_negatives all: the denominator runs over the centres of all training ages once each (uniform prior),
-d = squared Euclidean (--fbmc_dist l2) or L1 (l1); tau = --fbmc_tau, or --fbmc_tau * mean distance between the
-centres of different ages with --fbmc_tau_relative; log tau is learned at --fbmc_tau_lr unless --fix_fbmc_tau.
-Uses the labels of the training images (train_augmix_2stage.py does not). Before training the head of the
-pretrained model is applied to the centres: center_check.csv (age, train count, shot, prediction of the centre,
-|error|) and a per-shot summary in the log: the frozen head reaches at best these predictions.
-AugMix only with --retrain_split train; other splits (val: halved per age, one half trains, the other selects;
-calib) give the student the source-augmented x. Everything else (model selection by val bMAE every --eval_every
-steps, early stopping, outputs {split}_before/after.csv, test_metrics_*.csv) as train_augmix_2stage.py.
+FBMC with an explicit density term (see density_loss.py), and supervised controls on the same parameters.
+
+Train split only. Every image gets the source augmentation -> x and AugMix -> A(x) (--no_augmix: A(x) = x). The frozen
+pretrained model f0 gives z^c = f0(x), the student z^a = f(A(x)); BN gamma / beta (--adapt bn) or the whole backbone are
+trained, the head is frozen, BN layers are in training mode (their running statistics follow A(x)).
+    --objective fbmc:  L = ||z^a - z^c||^2 + lambda * log sum_y n_y exp(-||z^a - mu_y||^2), features divided by
+                       sqrt(h), h = --fbmc_tau * mean squared distance of the training features (fixed, computed once),
+                       mu_y / n_y: mean clean feature / number of training volumes of age y (--density proto);
+                       ablations: --density batch (minibatch features instead of prototypes), none (lambda = 0)
+    --objective l1 | sqrt_inv | bmc:  same trainable parameters, inputs and selection, but a supervised loss on the
+                       predictions of the frozen head (L1; L1 weighted by 1/sqrt(n_y); Balanced MSE BMC)
+The prototypes are saved next to the checkpoint (prototypes_<dataset>.npz): only its first run passes over the train set.
+--epoch epochs, step lr decay (--schedule, --lr_gamma), no early stopping. --select val: the epoch with the best val
+bMAE; --select last: the last epoch, val labels unused.
+Outputs: {split}_before/after.csv, test_metrics_*.csv, augmix_check*.
 """
 import copy
+import hashlib
 import time
 import argparse
 import logging
@@ -33,60 +32,69 @@ import torch.backends.cudnn as cudnn
 from torch.utils.data import DataLoader
 from tensorboard_logger import Logger
 
-from resnet import resnet50
-from datasets import AgeDB
+from torch.nn.modules.batchnorm import _BatchNorm
+
+from resnet import resnet18_3d
+from datasets import FOMO300K, FOMO300KAugMix, FOMO300KAugMixEval, read_split_csv, make_augmix
 from utils import *
 from plot_bias import plot_bias, plot_augmix_check
-from fbmc_center_loss import CenterBMCLoss
-from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
-from PIL import Image
-import torchvision.transforms as transforms
+from density_fit import fit_prototypes, merge_ages, prototype_bandwidth, smooth_prototypes
+from density_loss import DENSITIES, DensityFBMCLoss
+from balanaced_mse import BMCLoss
+from augmix3d_ops import OP_SETS
 
 import os
 
 os.environ["KMP_WARNINGS"] = "FALSE"
 
 parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-parser.add_argument('--retrain_split', type=str, default='train', choices=['train', 'val', 'calib'],
-                    help='which split of the csv the adaptation trains on; AugMix only for train (other splits: the '
-                         'student sees the source augmentation x); the targets are always the train-set age centres')
 parser.add_argument('--balanced_metric', action='store_true', default=False,
-                    help='model selection / early stopping on the balanced metric (bMAE with --loss l1)')
+                    help='model selection on the balanced metric (bMAE with --loss l1)')
 parser.add_argument('--seed', type=int, default=0,
-                    help='seed of the augmix check (image subset, AugMix views) and of the val halving '
-                         '(--retrain_split val)')
+                    help='seed of the training (torch) and of the augmix check')
+parser.add_argument('--select', type=str, default='val', choices=['val', 'last'],
+                    help='val: the epoch with the best val metric; last: the model after the last epoch (no val labels)')
 
 # AugMix (defaults of the AugMix paper / augmix_ops)
-parser.add_argument('--aug_ops', type=str, default='augmix', choices=sorted(OP_SETS), help='AugMix operation set')
+parser.add_argument('--aug_ops', type=str, default='mri', choices=sorted(OP_SETS), help='3D AugMix operation set')
 parser.add_argument('--aug_width', type=int, default=1, help='AugMix: number of chains')
 parser.add_argument('--aug_depth', type=int, default=3, help='AugMix: operations per chain')
 parser.add_argument('--aug_alpha', type=float, default=2., help='AugMix: Dirichlet / Beta parameter')
 parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operation severity')
-# adaptation with the feature-level BMC loss
+parser.add_argument('--aug_rotate', type=float, default=0., help='3D AugMix: max rotation (degrees per axis) '
+                    'applied once before the chains')
+parser.add_argument('--no_augmix', action='store_true', default=False, help='A(x) = x (ablation)')
+# adaptation
+parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l1', 'sqrt_inv', 'bmc'],
+                    help='fbmc, or a supervised control on the predictions of the frozen head')
+parser.add_argument('--density', type=str, default='proto', choices=DENSITIES, help='density of the FBMC loss')
+parser.add_argument('--fbmc_lambda', type=float, default=0.1,
+                    help='weight of the density term; < 1, otherwise the features drift without bound')
+parser.add_argument('--age_range', type=int, nargs=2, default=None, metavar=('LO', 'HI'),
+                    help='--density proto: ages < LO / > HI share the prototype of LO / HI, as the FDS buckets '
+                         '(3 99 on this dataset); only for the prototypes, never for the metrics (default: off)')
+parser.add_argument('--smooth_sigma', type=float, default=0.,
+                    help='--density proto: LDS / FDS smoothing of n_y / mu_y over 5 neighbouring ages with a Gaussian '
+                         'kernel of this sigma (0: off)')
 parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
-parser.add_argument('--max_steps', type=int, default=10000, help='maximum number of training steps')
-parser.add_argument('--eval_every', type=int, default=50,
-                    help='val evaluation + model selection every N steps (and at the last step)')
-parser.add_argument('--patience', type=int, default=10,
-                    help='early stopping: stop when the val metric has not improved for this many evaluations '
-                         '(0: never stop early)')
-parser.add_argument('--fbmc_tau', type=float, default=0.1, help='FBMC temperature (initial value when learned)')
-parser.add_argument('--fbmc_tau_relative', action='store_true', default=False,
-                    help='tau = fbmc_tau * mean distance between the centres of different ages (squared L2 or L1)')
-parser.add_argument('--fbmc_negatives', type=str, default='batch', choices=['batch', 'all'],
-                    help='denominator: the centres of the labels of the batch (batch, as BMC: training prior) or the '
-                         'centres of all training ages once each (all: uniform prior)')
-parser.add_argument('--fbmc_dist', type=str, default='l2', choices=['l2', 'l1'],
-                    help='FBMC distance: squared Euclidean (l2, the BMC kernel) or L1')
-parser.add_argument('--fix_fbmc_tau', action='store_true', default=False,
-                    help='keep tau fixed (default: learned with the loss, as noise_sigma of Balanced MSE)')
-parser.add_argument('--fbmc_tau_lr', type=float, default=2e-4, help='learning rate of the learnable log tau')
+parser.add_argument('--epoch', type=int, default=90, help='number of epochs')
+parser.add_argument('--schedule', type=int, nargs='*', default=[60, 80], help='multiply the lr by --lr_gamma here')
+parser.add_argument('--lr_gamma', type=float, default=0.1, help='lr decay factor at every --schedule epoch')
+parser.add_argument('--fbmc_tau', type=float, default=1.,
+                    help='bandwidth h / mean squared distance between training features (fixed)')
 
 # training/optimization related
-parser.add_argument('--dataset', type=str, default='agedb', choices=['imdb_wiki', 'agedb'], help='dataset name')
-parser.add_argument('--data_dir', type=str, default='./data', help='data directory')
-parser.add_argument('--model', type=str, default='resnet50', help='model name')
+parser.add_argument('--dataset', type=str, default='fomo300k', choices=['fomo300k'], help='dataset name')
+parser.add_argument('--data_dir', type=str,
+                    default='/isilon/datalake/dma_research/scratch/damalab/Data/Shihua/FOMO300K/npy_96x96x96',
+                    help='root of the preprocessed volumes (data/preprocess_fomo300k.py --out_dir); csv "path" is '
+                         'relative to it')
+parser.add_argument('--csv_path', type=str, default='./data/fomo300k.csv',
+                    help='split CSV (data/create_fomo300k_split.py); replaced by the data_split.csv of the '
+                         'pretraining run when there is one')
+parser.add_argument('--model', type=str, default='resnet18_3d', choices=['resnet18_3d'], help='model name')
+parser.add_argument('--amp', action='store_true', default=False, help='mixed precision (bf16 if supported, else fp16)')
 parser.add_argument('--store_root', type=str, default=None,
                     help='root path for checkpoints and logs (default: the folder of --pretrained)')
 parser.add_argument('--store_name', type=str, default='', help='experiment store name')
@@ -97,28 +105,35 @@ parser.add_argument('--loss', type=str, default='l1', choices=['mse', 'l1'],
 parser.add_argument('--lr', type=float, default=1e-4, help='learning rate of the adapted parameters')
 parser.add_argument('--momentum', type=float, default=0.9, help='optimizer momentum (sgd)')
 parser.add_argument('--weight_decay', type=float, default=1e-4, help='optimizer weight decay (sgd)')
-parser.add_argument('--batch_size', type=int, default=256, help='batch size')
+parser.add_argument('--batch_size', type=int, default=64, help='batch size')
 parser.add_argument('--print_freq', type=int, default=10, help='logging frequency')
-parser.add_argument('--img_size', type=int, default=224, help='image size used in training')
-parser.add_argument('--workers', type=int, default=32, help='number of workers used in data loading')
+parser.add_argument('--workers', type=int, default=16, help='number of workers used in data loading')
 parser.add_argument('--pretrained', type=str, default='', help='checkpoint of the pretrained model (required)')
 
 args, unknown = parser.parse_known_args()
 
 assert args.pretrained, 'set --pretrained: the pretrained model to adapt'
 args.resume, args.evaluate = '', False   # read by utils.prepare_folders
-assert args.max_steps > 0 and args.eval_every > 0 and args.patience >= 0
-USE_AUGMIX = args.retrain_split == 'train'   # other splits: source augmentation x (no AugMix)
+assert args.epoch > 0 and args.lr_gamma > 0
+USE_AUGMIX = not args.no_augmix
+if args.density != 'proto':
+    args.smooth_sigma, args.age_range = 0., None
+assert args.age_range is None or args.age_range[0] < args.age_range[1]
+if args.density == 'none':
+    args.fbmc_lambda = 0.
+torch.manual_seed(args.seed)
 if args.store_root is None:   # experiment folder goes next to the pretrained ckpt
     args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
 args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if args.store_name else '')
-                   + ({'train': '', 'val': f'_valhalf-seed{args.seed}'}.get(args.retrain_split, f'_{args.retrain_split}'))
                    + ('_balanced_metric' if args.balanced_metric else '')
                    + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
-                      if args.retrain_split == 'train' else '_noaugmix')
-                   + f'_adapt-{args.adapt}-max{args.max_steps}-eval{args.eval_every}-pat{args.patience}'
-                   + f'_fbmccenter-{args.fbmc_negatives}-t{args.fbmc_tau}' + ('rel' if args.fbmc_tau_relative else '')
-                   + ('' if args.fix_fbmc_tau else f'-learnlog{args.fbmc_tau_lr}') + f'-{args.fbmc_dist}'
+                      + (f'-r{args.aug_rotate:g}' if args.aug_rotate > 0 else '') if USE_AUGMIX else '_noaugmix')
+                   + f'_{args.adapt}-ep{args.epoch}' + ''.join(f'-{m}' for m in args.schedule) + f'-g{args.lr_gamma:g}'
+                   + ('' if args.select == 'val' else '-last')
+                   + (f'_{args.density}' + (f'-r{args.age_range[0]}-{args.age_range[1]}' if args.age_range else '')
+                      + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
+                      + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
+                      else f'_sup-{args.objective}') + f'_seed{args.seed}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
 prepare_folders(args)
@@ -138,71 +153,34 @@ print(f"Store name: {args.store_name}")
 tb_logger = Logger(logdir=os.path.join(args.store_root, args.store_name), flush_secs=2)
 
 
-class AgeDBAugMix(AgeDB):
-    """Train image -> (x, A(x), label, weight): x with the source augmentation (as AgeDB split='train'), A(x) the
-    AugMix of the same x; both normalised as AgeDB ([.5] * 3). Without AugMix (USE_AUGMIX False): A(x) = x."""
-
-    def __init__(self, *a, **kw):
-        super().__init__(*a, **kw)
-        self.resize = transforms.Resize((self.img_size, self.img_size))
-        self.ops = OP_SETS[args.aug_ops]
-
-    def __getitem__(self, index):
-        index = index % len(self.df)
-        row = self.df.iloc[index]
-        rng = np.random.default_rng(int(torch.randint(0, 2 ** 31 - 1, (1,))))   # differs per worker and epoch
-        img = self.resize(Image.open(os.path.join(self.data_dir, row['path'])).convert('RGB'))
-        img = crop_pad(img, 0, rng)          # RandomCrop(img_size, padding=16)
-        if rng.random() < 0.5:               # RandomHorizontalFlip
-            img = hflip(img, 0, rng)
-        x = torch.from_numpy(to_array(img))
-        if USE_AUGMIX:
-            aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
-            aug = torch.from_numpy(((aug - 0.5) / 0.5).transpose(2, 0, 1).copy())
-        else:   # no AugMix: the student gets the source-augmented x itself
-            aug = x
-        label = np.asarray([row['age']]).astype('float32')
-        weight = np.asarray([self.weights[index]]).astype('float32') if self.weights is not None \
-            else np.asarray([np.float32(1.)])
-        return x, aug, label, weight
+AUGMIX = make_augmix(args)
+AMP_DTYPE, SCALER = None, None   # set in main() when --amp
 
 
-class AgeDBAugMixEval(AgeDB):
-    """Image -> (A(x), label, weight) with one fixed AugMix view per image (seeded by --seed and the index, identical
-    in every run with the same AugMix setting). train_geometry=True: x first gets the training geometry
-    (RandomCrop(padding 16) + horizontal flip, also seeded), i.e. what the student sees during training."""
+def autocast():
+    return torch.autocast('cuda', dtype=AMP_DTYPE or torch.float16, enabled=AMP_DTYPE is not None)
 
-    def __init__(self, *a, train_geometry=False, **kw):
-        super().__init__(*a, **kw)
-        self.resize = transforms.Resize((self.img_size, self.img_size))
-        self.ops = OP_SETS[args.aug_ops]
-        self.train_geometry = train_geometry
 
-    def __getitem__(self, index):
-        index = index % len(self.df)
-        row = self.df.iloc[index]
-        rng = np.random.default_rng(args.seed * 1000003 + index)
-        img = self.resize(Image.open(os.path.join(self.data_dir, row['path'])).convert('RGB'))
-        if self.train_geometry:
-            img = crop_pad(img, 0, rng)
-            if rng.random() < 0.5:
-                img = hflip(img, 0, rng)
-        aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
-        aug = ((aug - 0.5) / 0.5).transpose(2, 0, 1).copy()
-        label = np.asarray([row['age']]).astype('float32')
-        return torch.from_numpy(aug), label, np.asarray([np.float32(1.)])
+def make_loader(dataset, shuffle=False, persistent=False):
+    """Loader of 3D volumes; persistent=True keeps the workers alive between passes (and prefetches), for the
+    loaders that are iterated many times (training, val)."""
+    kw = dict(num_workers=args.workers, pin_memory=True, drop_last=False)
+    if persistent and args.workers > 0:
+        kw.update(persistent_workers=True, prefetch_factor=4)
+    return DataLoader(dataset, batch_size=args.batch_size, shuffle=shuffle, **kw)
 
 
 def augmix_setting():
-    return (f"AugMix setting: ops={args.aug_ops} ({', '.join(op.__name__ for op in OP_SETS[args.aug_ops])}), "
-            f"width={args.aug_width}, depth={args.aug_depth}, alpha={args.aug_alpha}, severity={args.aug_severity}")
+    return f"AugMix setting: {AUGMIX}"
 
 
 @torch.no_grad()
 def predict(net, loader):
     preds, labels = [], []
     for inputs, targets, _ in loader:
-        preds.append(net(inputs.cuda(non_blocking=True))[0].float().cpu().numpy().reshape(-1))
+        with autocast():
+            out = net(inputs.cuda(non_blocking=True))[0]
+        preds.append(out.float().cpu().numpy().reshape(-1))
         labels.append(np.asarray(targets).reshape(-1))
     return pd.DataFrame({'y_true': np.concatenate(labels), 'y_pred': np.concatenate(preds)})
 
@@ -215,20 +193,17 @@ def augmix_check(net, df_retrain, val_loader, train_labels):
     images without augmentation) and augmix_check.png (y_pred vs y scatter)."""
     n_val = len(val_loader.dataset)
     df_sub = df_retrain.sample(n=min(n_val, len(df_retrain)), random_state=args.seed)   # uniform, same size as val
-    aug_loader = DataLoader(AgeDBAugMixEval(data_dir=args.data_dir, df=df_sub, img_size=args.img_size,
-                                            split='val', train_geometry=True),
-                            batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
+    aug_loader = make_loader(FOMO300KAugMixEval(data_dir=args.data_dir, df=df_sub, split='val', augmix=AUGMIX,
+                                                seed=args.seed, train_geometry=True))
     run_dir = os.path.join(args.store_root, args.store_name)
-    clean_train_loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_sub, img_size=args.img_size, split='val'),
-                                    batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
-                                    pin_memory=True)   # the same training images, clean (eval transform)
+    clean_train_loader = make_loader(FOMO300K(data_dir=args.data_dir, df=df_sub, split='val'))   # same, clean
     clean, aug, clean_train = predict(net, val_loader), predict(net, aug_loader), predict(net, clean_train_loader)
     clean.to_csv(os.path.join(run_dir, 'augmix_check_val_clean.csv'), index=False)
     aug.to_csv(os.path.join(run_dir, 'augmix_check_train_augmix.csv'), index=False)
     clean_train.to_csv(os.path.join(run_dir, 'augmix_check_train_clean.csv'), index=False)
     path = plot_augmix_check(clean, aug, train_labels, os.path.join(run_dir, 'augmix_check.png'), augmix_setting(),
-                             aug_name=f'AugMix {args.retrain_split}', clean_train=clean_train,
-                             clean_train_name=f'clean {args.retrain_split}')
+                             aug_name='AugMix train', clean_train=clean_train,
+                             clean_train_name='clean train')
     print(f'===> Saved {path}')
 
 
@@ -243,7 +218,7 @@ class WithFeatures(nn.Module):
         n = self.net
         x = n.maxpool(n.relu(n.bn1(n.conv1(x))))
         x = n.avgpool(n.layer4(n.layer3(n.layer2(n.layer1(x)))))
-        feat = x.view(x.size(0), -1)
+        feat = x.view(x.size(0), -1).float()   # float32 features also under --amp (as resnet.py)
         return n.linear(feat), feat
 
 
@@ -251,57 +226,42 @@ def main():
     if args.gpu is not None:
         print(f"Use GPU: {args.gpu} for training")
 
-    print(f'=====> {augmix_setting()}' if USE_AUGMIX else
-          f'=====> No AugMix (training split {args.retrain_split}): the student sees the source augmentation x')
-    print(f'=====> FBMC-center: targets = train-set feature centres of the ages, negatives: {args.fbmc_negatives}')
-    print(f'=====> adapt={args.adapt} (head frozen), at most {args.max_steps} steps, val every {args.eval_every} '
-          f'steps, early stopping after {args.patience} evaluations without improvement, lr {args.lr}, '
-          f'FBMC tau {args.fbmc_tau}' + (' (relative to the mean centre distance)' if args.fbmc_tau_relative else '')
-          + (', fixed' if args.fix_fbmc_tau else f', learned as log tau (lr {args.fbmc_tau_lr})')
-          + (', squared L2' if args.fbmc_dist == 'l2' else ', L1'))
+    print(f'=====> {augmix_setting()}' if USE_AUGMIX else '=====> No AugMix: the student sees x')
+    print(f'=====> objective={args.objective}, adapt={args.adapt} (head frozen), {args.epoch} epochs, '
+          f'select={args.select}, lr {args.lr}')
     # Data
     print('=====> Preparing data...')
-    print(f"File (.csv): {args.dataset}.csv")
-    df = pd.read_csv(os.path.join(args.data_dir, f"{args.dataset}.csv"))
+    df = read_split_csv(args.csv_path, args.pretrained)
     df_train, df_val, df_test = df[df['split'] == 'train'], df[df['split'] == 'val'], df[df['split'] == 'test']
     train_labels = df_train['age']  # many/medium/few-shot groups are always defined by the original train split
     df_calib = df[df['split'] == 'calib']
-    df_retrain = df[df['split'] == args.retrain_split]
-    assert len(df_retrain), f"split '{args.retrain_split}' not found in {args.dataset}.csv"
-    df_select = df_val   # model selection / early stopping
-    if args.retrain_split == 'val':   # one half of val trains, the other half selects the model
-        df_retrain, df_select = halve_by_age(df_val, args.seed)
-        print(f"Val split halved per age (seed {args.seed}): {len(df_retrain)} images train, {len(df_select)} images "
-              f"select the model")
-    print(f"Training split: {args.retrain_split} ({len(df_retrain)} samples), uniformly random minibatches; "
-          f"model selection on {len(df_select)} val images")
-
+    df_retrain = df_train
     # split='train' only selects the (unchanged) training augmentation
-    train_dataset = AgeDBAugMix(data_dir=args.data_dir, df=df_retrain, img_size=args.img_size, split='train')
-    val_dataset = AgeDB(data_dir=args.data_dir, df=df_val, img_size=args.img_size, split='val')
-    test_dataset = AgeDB(data_dir=args.data_dir, df=df_test, img_size=args.img_size, split='test')
+    train_dataset = FOMO300KAugMix(data_dir=args.data_dir, df=df_retrain, split='train',
+                                   augmix=AUGMIX if USE_AUGMIX else None,
+                                   reweight='sqrt_inv' if args.objective == 'sqrt_inv' else 'none')
+    val_dataset = FOMO300K(data_dir=args.data_dir, df=df_val, split='val')
+    test_dataset = FOMO300K(data_dir=args.data_dir, df=df_test, split='test')
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
-                              num_workers=args.workers, pin_memory=True, drop_last=False)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
-                            num_workers=args.workers, pin_memory=True, drop_last=False)
-    # model selection: the selection half of val (--retrain_split val) or the whole val split
-    select_loader = val_loader_of(df_select) if args.retrain_split == 'val' else val_loader
-    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
-                             num_workers=args.workers, pin_memory=True, drop_last=False)
+    train_loader = make_loader(train_dataset, shuffle=True, persistent=True)
+    val_loader = make_loader(val_dataset, persistent=True)
+    test_loader = make_loader(test_dataset)
     dump_loaders = {'val': val_loader, 'test': test_loader}  # for {split}_before.csv / {split}_after.csv
     if len(df_calib):
-        dump_loaders['calib'] = DataLoader(
-            AgeDB(data_dir=args.data_dir, df=df_calib, img_size=args.img_size, split='calib'),
-            batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, drop_last=False)
+        dump_loaders['calib'] = make_loader(FOMO300K(data_dir=args.data_dir, df=df_calib, split='eval'))   # no aug
     print(f"Training data size: {len(train_dataset)}")
     print(f"Validation data size: {len(val_dataset)}")
     print(f"Test data size: {len(test_dataset)}")
 
     # Model
     print('=====> Building model...')
-    model = resnet50(fds=False, bucket_num=100, bucket_start=0, start_update=0, start_smooth=1,   # FDS unused
-                     kernel='gaussian', ks=5, sigma=1, momentum=0.9)
+    global AMP_DTYPE, SCALER
+    if args.amp:
+        AMP_DTYPE = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        SCALER = torch.cuda.amp.GradScaler() if AMP_DTYPE == torch.float16 else None
+        print(f"===> Mixed precision: {AMP_DTYPE}")
+    model = resnet18_3d(fds=False, bucket_num=100, bucket_start=3, start_update=0, start_smooth=1,   # FDS unused
+                        kernel='gaussian', ks=5, sigma=1, momentum=0.9)
     model = torch.nn.DataParallel(model).cuda()
     for param in model.parameters():
         param.requires_grad = False
@@ -328,75 +288,66 @@ def main():
 
     # ---------- adapt BN gamma / beta or the whole backbone with the FBMC loss (head frozen) ----------
     if args.adapt == 'bn':
-        params = [p for m in model.module.modules() if isinstance(m, nn.BatchNorm2d) for p in m.parameters()]
+        params = [p for m in model.module.modules() if isinstance(m, _BatchNorm) for p in m.parameters()]
     else:
         params = [p for n, p in model.module.named_parameters() if not n.startswith('linear.')]
     for p in params:
         p.requires_grad = True
-    print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params) with the FBMC-center loss')
-    # targets: mean teacher feature of the clean training images of each age, computed once before training
-    centers_loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
-                                batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-    bins = load_or_fit_bin_centers(teacher, centers_loader)
-    center_check(teacher, bins, train_labels)
-    fbmc = CenterBMCLoss(bins['ages'], bins['centers'], args.fbmc_tau, args.fbmc_tau_relative, args.fbmc_dist,
-                         learnable=not args.fix_fbmc_tau, negatives=args.fbmc_negatives).cuda()
+    print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params), objective {args.objective}')
+    criterion = build_density_loss(teacher, df_train) if args.objective == 'fbmc' else \
+        BMCLoss(10.) if args.objective == 'bmc' else None
     optimizer = torch.optim.Adam(params, lr=args.lr) if args.optimizer == 'adam' else \
         torch.optim.SGD(params, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
-    if not args.fix_fbmc_tau:   # as noise_sigma of Balanced MSE: own lr
-        optimizer.add_param_group({'params': [fbmc.log_temperature], 'lr': args.fbmc_tau_lr, 'weight_decay': 0.,
-                                   'name': 'fbmc_log_tau'})
+    if args.objective == 'bmc':   # noise sigma of Balanced MSE, own lr (as train.sh)
+        optimizer.add_param_group({'params': [criterion.noise_sigma], 'lr': 1e-2, 'weight_decay': 0.,
+                                   'name': 'noise_sigma'})
 
-    total, every = args.max_steps, args.eval_every
-    print(f'===> At most {total} steps ({total / len(train_loader):.2f} epochs of {len(train_loader)} steps), '
-          f'val evaluation + model selection every {every} steps, patience {args.patience} evaluations')
-    best_loss, bad_evals, batches, step = 1e5, 0, cycle(train_loader), 0
-    while step < total:
-        n = min(every, total - step)
-        train_loss = train_adapt(batches, n, model, optimizer, step, total, fbmc)
-        step += n
+    print(f'===> {args.epoch} epochs of {len(train_loader)} steps, lr {args.lr} * {args.lr_gamma} at epochs '
+          f'{args.schedule}, val evaluation + model selection after every epoch, no early stopping')
+    torch.manual_seed(args.seed)   # same batches whether the prototypes were computed (uses random numbers) or loaded
+    best_loss = 1e5
+    for epoch in range(args.epoch):
+        lr = args.lr * args.lr_gamma ** sum(epoch >= m for m in args.schedule)
+        for group in optimizer.param_groups:
+            if group.get('name') != 'noise_sigma':   # own constant lr, as train.py
+                group['lr'] = lr
+        train_loss, stats = train_adapt(train_loader, model, teacher, optimizer, epoch, criterion)
         # model selection as train.py, with the pretrained head on the adapted features
-        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(select_loader, model,
+        val_loss_mse, val_loss_l1, val_loss_gmean, mean_MSE, mean_L1 = validate(val_loader, model,
                                                                                 train_labels=train_labels)
         loss_metric = val_loss_mse if args.loss == 'mse' else val_loss_l1
         if args.balanced_metric:
             loss_metric = mean_MSE if args.loss == 'mse' else mean_L1
-        is_best = loss_metric < best_loss
-        best_loss = min(loss_metric, best_loss)
-        bad_evals = 0 if is_best else bad_evals + 1
-        save_checkpoint(args, {'step': step, 'epoch': step / len(train_loader), 'model': args.model,
-                               'best_loss': best_loss, 'state_dict': model.state_dict(),
-                               'optimizer': optimizer.state_dict(), 'fbmc_tau': fbmc.tau}, is_best)
-        print(f"[step {step}/{total}] FBMC [{train_loss:.4f}], tau [{fbmc.tau:.5f}]; val: L1 [{val_loss_l1:.4f}], "
-              f"bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}; best {best_loss:.4f}; "
-              f"no improvement for {bad_evals}/{args.patience} evaluations")
-        tb_logger.log_value('train_fbmc', train_loss, step)
-        tb_logger.log_value('val_l1', val_loss_l1, step)
-        tb_logger.log_value('val_bmae', mean_L1, step)
-        tb_logger.log_value('fbmc_tau', fbmc.tau, step)
-        if args.patience and bad_evals >= args.patience:
-            print(f"===> Early stopping at step {step}: no val improvement for {args.patience} evaluations "
-                  f"({args.patience * every} steps)")
-            break
+        is_best = args.select == 'last' or loss_metric < best_loss   # last: always keep the newest
+        best_loss = float(min(loss_metric, best_loss))   # not a numpy scalar: torch >= 2.6 refuses to load it
+        save_checkpoint(args, {'epoch': epoch + 1, 'model': args.model, 'best_loss': best_loss,
+                               'state_dict': model.state_dict(), 'optimizer': optimizer.state_dict(), **stats}, is_best)
+        print(f"[epoch {epoch + 1}/{args.epoch}] lr {lr:g}, loss [{train_loss:.4f}] {stats}; val: L1 "
+              f"[{val_loss_l1:.4f}], bMAE [{mean_L1:.4f}]{' *best*' if is_best else ''}; best {best_loss:.4f}")
+        tb_logger.log_value('lr', lr, epoch + 1)
+        tb_logger.log_value('train_loss', train_loss, epoch + 1)
+        tb_logger.log_value('val_l1', val_loss_l1, epoch + 1)
+        tb_logger.log_value('val_bmae', mean_L1, epoch + 1)
+        for k, v in stats.items():
+            tb_logger.log_value(k, v, epoch + 1)
 
-    # test with the best checkpoint
+    # test with the selected checkpoint
     print("=" * 120)
     best = torch.load(f"{args.store_root}/{args.store_name}/ckpt.best.pth.tar")
     model.load_state_dict(best['state_dict'])
-    print(f"Loaded best model: step {best['step']} (tau {best['fbmc_tau']:.5f}), best val loss {best['best_loss']:.4f}")
+    print(f"Loaded best model: epoch {best['epoch']}, best val loss {best['best_loss']:.4f}")
     test_loss_mse, test_loss_l1, test_loss_gmean, mean_MSE, mean_L1 = validate(test_loader, model,
                                                                                train_labels=train_labels, prefix='Test')
-    save_test_metrics('after', step=best['step'], stopped_at=step, fbmc_tau=best['fbmc_tau'])
+    save_test_metrics('after', epoch=best['epoch'], **{k: best[k] for k in stats})
     print(f"Test loss: bMSE [{mean_MSE:.4f}], bMAE [{mean_L1:.4f}], MSE [{test_loss_mse:.4f}], "
           f"L1 [{test_loss_l1:.4f}], G-Mean [{test_loss_gmean:.4f}]")
     for split, loader in dump_loaders.items():
         dump_predictions(loader, model, f'{split}_after.csv')
     try:   # feature-space age (nearest train-age centroid) before (= teacher) / after, for plot_bias.py
-        train_eval_loader = DataLoader(
-            AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
-            batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
+        train_eval_loader = make_loader(FOMO300K(data_dir=args.data_dir, df=df_train, split='val'))
         eval_loaders = {'val': val_loader, 'test': test_loader}
-        dump_feature_ages(train_eval_loader, eval_loaders, teacher, 'before')
+        p = load_or_fit_prototypes(teacher, df_train)   # = the centroids of the teacher: no pass over the train set
+        dump_feature_ages(None, eval_loaders, teacher, 'before', centroids=(p['ages'], p['means']))
         dump_feature_ages(train_eval_loader, eval_loaders, nn.DataParallel(WithFeatures(model.module)), 'after')
     except Exception as e:
         print(f"===> feature dump failed: {e}")
@@ -408,55 +359,66 @@ def main():
     print("Done")
 
 
-@torch.no_grad()
-def load_or_fit_bin_centers(teacher, loader):
-    """Bin centres of the training set: mean teacher (pretrained) feature of the clean training images (eval
-    transform) of every integer age. Fitted once per checkpoint and cached next to it as
-    fbmc_bin_centers_<dataset>.pt (same file as train_augmix_2stage.py). Returns {'ages' [K], 'centers' [K, D],
-    'counts' [K]} (CPU); CenterBMCLoss maps an age without training images to the nearest training age."""
-    path = os.path.join(os.path.dirname(os.path.abspath(args.pretrained)), f'fbmc_bin_centers_{args.dataset}.pt')
+PROTOTYPES = None   # of the pretrained model, set by load_or_fit_prototypes
+
+
+def load_or_fit_prototypes(teacher, df_train):
+    """Teacher statistics per training age (fit_prototypes without merging or smoothing, so that one file serves every
+    --age_range / --smooth_sigma / --fbmc_tau), saved next to the checkpoint in prototypes_<dataset>.npz. Loaded if the
+    file belongs to these weights and this training split, else computed by one pass over the clean volumes."""
+    global PROTOTYPES
+    if PROTOTYPES is not None:
+        return PROTOTYPES
+    folder = os.path.dirname(os.path.abspath(args.pretrained))
+    path = os.path.join(folder, f'prototypes_{args.dataset}.npz')
+    ages, counts = np.unique(np.round(df_train['age'].to_numpy()).astype(int), return_counts=True)
+    digest = hashlib.sha1()
+    for v in teacher.state_dict().values():
+        digest.update(v.cpu().numpy().tobytes())
+    digest = digest.hexdigest()
     if os.path.isfile(path):
-        bins = torch.load(path, map_location='cpu')
-        print(f'===> Loaded bin centres ({len(bins["ages"])} ages, {int(bins["counts"].sum())} train images) '
-              f'from {path}')
-    else:
-        print(f'===> Computing the bin centres (mean teacher feature per training age) -> {path}')
-        teacher.eval()
-        sums, counts = {}, {}
-        for inputs, targets, _ in loader:
-            f = teacher(inputs.cuda(non_blocking=True))[1].double().cpu()
-            for a in torch.unique(targets.view(-1).round()).tolist():
-                m = targets.view(-1).round() == a
-                sums[a] = sums.get(a, 0) + f[m].sum(0)
-                counts[a] = counts.get(a, 0) + int(m.sum())
-        ages = sorted(sums)
-        bins = {'ages': torch.tensor(ages, dtype=torch.float32),
-                'centers': torch.stack([sums[a] / counts[a] for a in ages]).float(),
-                'counts': torch.tensor([counts[a] for a in ages]), 'pretrained': args.pretrained}
-        tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may compute it at once
-        torch.save(bins, tmp)
-        os.replace(tmp, path)
-    return bins
+        with np.load(path) as saved:
+            p = {k: saved[k] for k in saved.files}
+        if str(p.pop('weights')) == digest and np.array_equal(p['ages'], ages) and np.array_equal(p['counts'], counts):
+            print(f'===> Prototypes loaded: {path}')
+            PROTOTYPES = p
+            return p
+        print(f'===> {path} belongs to other weights or another training split: computed again')
+    print(f'===> Prototypes: one pass over {len(df_train)} training volumes')
+    loader = make_loader(FOMO300K(data_dir=args.data_dir, df=df_train, split='val'))
+    z, y = (a.cpu().numpy() for a in extract_features(teacher, loader))
+    torch.cuda.empty_cache()
+    p = fit_prototypes(z, y)
+    tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may write it at once
+    with open(tmp, 'wb') as f:
+        np.savez(f, weights=digest, **p)
+    os.replace(tmp, path)
+    print(f'===> Prototypes saved: {path}')
+    PROTOTYPES = p
+    return p
 
 
-@torch.no_grad()
-def center_check(teacher, bins, train_labels):
-    """Prediction of the frozen pretrained head on every age centre, ŷ(c_y) = w.c_y + b, i.e. the best prediction the
-    adapted features of age y can reach when they sit on the centre. Saves center_check.csv and logs the mean
-    |ŷ(c_y) - y| over the ages of every shot (Many > 100, Few < 20 training images)."""
-    ages = bins['ages'].numpy()
-    preds = teacher.module.net.linear(bins['centers'].cuda()).view(-1).float().cpu().numpy()
-    counts = pd.Series(np.asarray(train_labels).astype(int)).value_counts()
-    n = np.array([counts.get(int(round(a)), 0) for a in ages])
-    shot = np.where(n > 100, 'many', np.where(n < 20, 'few', 'median'))
-    df = pd.DataFrame({'age': ages, 'train_count': n, 'shot': shot, 'center_pred': preds,
-                       'abs_err': np.abs(preds - ages)})
-    path = os.path.join(args.store_root, args.store_name, 'center_check.csv')
-    df.to_csv(path, index=False)
-    summary = ', '.join(f"{s}: {df.loc[df['shot'] == s, 'abs_err'].mean():.3f} ({int((df['shot'] == s).sum())} ages)"
-                        for s in ('many', 'median', 'few') if (df['shot'] == s).any())
-    print(f"===> Head on the age centres, mean |ŷ(c_y) - y| per shot: {summary}; all ages "
-          f"{df['abs_err'].mean():.3f}; mean signed ŷ(c_y) - y on Few {(df.loc[df['shot'] == 'few', 'center_pred'] - df.loc[df['shot'] == 'few', 'age']).mean():+.3f} -> {path}")
+def build_density_loss(teacher, df_train):
+    p = load_or_fit_prototypes(teacher, df_train)
+    h = prototype_bandwidth(p, args.fbmc_tau)
+    print(f'===> h = {args.fbmc_tau} * {h / args.fbmc_tau:.4g} = {h:.4g}')
+    if args.density != 'proto':
+        return DensityFBMCLoss(args.density, h, args.fbmc_lambda).cuda()
+    if args.age_range:
+        p = merge_ages(p, args.age_range)
+    eps = 2. * p['within_var'] / h     # within-age variance / (h / 2): dropped by the loss, must be << 1
+    print(f'===> {len(p["counts"])} age prototypes ({p["ages"].min()} - {p["ages"].max()}), n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
+          f'variance / (h/2): median {np.median(eps):.2g}, max {eps.max():.2g}')
+    if args.smooth_sigma > 0:
+        raw, p = p, smooth_prototypes(p, args.smooth_sigma)
+        shift = ((p['means'] - raw['means']) ** 2).sum(1) / h
+        few = raw['counts'] < 20
+        print(f'===> LDS / FDS smoothing, sigma {args.smooth_sigma:g}: ||mu~ - mu||^2 / h, mean over the ages: '
+              f'n_y < 20 {shift[few].mean() if few.any() else 0:.2g}, n_y >= 20 {shift[~few].mean():.2g}')
+    if args.fbmc_lambda >= 1:
+        print('===> WARNING: lambda >= 1, the features are not bounded and the result depends on the selected epoch')
+    means, counts = (torch.tensor(p[k], dtype=torch.float32) for k in ('means', 'counts'))
+    return DensityFBMCLoss('proto', h, args.fbmc_lambda, means, counts).cuda()
 
 
 @torch.no_grad()
@@ -464,20 +426,25 @@ def extract_features(net, loader):
     net.eval()
     feats, labels = [], []
     for inputs, targets, _ in loader:
-        feats.append(net(inputs.cuda(non_blocking=True))[1].float())
+        with autocast():
+            f = net(inputs.cuda(non_blocking=True))[1]
+        feats.append(f.float())
         labels.append(targets.view(-1))
     return torch.cat(feats), torch.cat(labels).cuda()
 
 
 @torch.no_grad()
-def dump_feature_ages(train_loader, eval_loaders, net, stage):
+def dump_feature_ages(train_loader, eval_loaders, net, stage, centroids=None):
     """Feature-space age of every val / test image, independent of the regression head: the age whose centroid of
     the (clean, eval-transform) train features is nearest (Euclidean). Every train age has one centroid, so the
     read-out itself is balanced; a model whose features of age y lie closest to the age-y centroid gets 0 error.
-    Saves {split}_feat_{stage}.csv (y_feat, y_true)."""
-    f_tr, y_tr = extract_features(net, train_loader)
-    ages = torch.unique(y_tr.round())
-    centroids = torch.stack([f_tr[y_tr.round() == a].mean(0) for a in ages])
+    centroids: (ages, features) if already known. Saves {split}_feat_{stage}.csv (y_feat, y_true)."""
+    if centroids is None:
+        f_tr, y_tr = extract_features(net, train_loader)
+        ages = torch.unique(y_tr.round())
+        centroids = torch.stack([f_tr[y_tr.round() == a].mean(0) for a in ages])
+    else:
+        ages, centroids = (torch.tensor(a, dtype=torch.float32).cuda() for a in centroids)
     for split, loader in eval_loaders.items():
         f, y = extract_features(net, loader)
         y_feat = ages[torch.cdist(f, centroids).argmin(1)]
@@ -491,7 +458,9 @@ def dump_predictions(loader, model, filename):
     preds, labels = [], []
     with torch.no_grad():
         for inputs, targets, _ in loader:
-            preds.append(model(inputs.cuda(non_blocking=True)).cpu().numpy().reshape(-1))
+            with autocast():
+                outputs = model(inputs.cuda(non_blocking=True))
+            preds.append(outputs.float().cpu().numpy().reshape(-1))
             labels.append(targets.numpy().reshape(-1))
     path = os.path.join(args.store_root, args.store_name, filename)
     pd.DataFrame({'y_pred': np.concatenate(preds), 'y_true': np.concatenate(labels)}).to_csv(path, index=False)
@@ -502,67 +471,55 @@ def bn_eval(model):
     """Training mode, but every BN layer in eval mode: the running statistics stay those of the pretrained model."""
     model.train()
     for m in model.modules():
-        if isinstance(m, nn.BatchNorm2d):
+        if isinstance(m, _BatchNorm):
             m.eval()
 
 
-def halve_by_age(df, seed):
-    """Split df in two halves per integer age (shuffled with seed): (training half, model-selection half); an age
-    with an odd count gives the extra image to the training half."""
-    rng = np.random.default_rng(seed)
-    first, second = [], []
-    for _, g in df.groupby(df['age'].round().astype(int)):
-        idx = rng.permutation(g.index.to_numpy())
-        k = (len(idx) + 1) // 2
-        first.extend(idx[:k])
-        second.extend(idx[k:])
-    return df.loc[sorted(first)], df.loc[sorted(second)]
-
-
-def val_loader_of(df):
-    return DataLoader(AgeDB(data_dir=args.data_dir, df=df, img_size=args.img_size, split='val'),
-                      batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True,
-                      drop_last=False)
-
-
-def cycle(loader):
-    """Endless batches: a new pass over the loader (new shuffle) whenever one ends."""
-    while True:
-        for batch in loader:
-            yield batch
-
-
-def train_adapt(batches, n_steps, model, optimizer, step0, total, fbmc):
-    """n_steps steps of FBMC-center: the student features of A(x) against the pre-computed centres of the labels
-    (no teacher forward pass)."""
+def train_adapt(train_loader, model, teacher, optimizer, epoch, criterion):
+    """One epoch; returns the mean loss and the mean of the loss statistics (cons, logp, n_eff; fbmc only)."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
-    losses = AverageMeter('Loss (FBMC)', ':.4f')
-    tau_meter = AverageMeter('Tau', ':.5f')
-    progress = ProgressMeter(n_steps, [batch_time, data_time, losses, tau_meter],
-                             prefix=f"Adapt steps {step0}-{step0 + n_steps}/{total}: ")
-    bn_eval(model)
+    losses = AverageMeter('Loss', ':.4f')
+    meters = {k: AverageMeter(k, ':.4g') for k in (('cons', 'logp', 'n_eff') if args.objective == 'fbmc' else ())}
+    progress = ProgressMeter(len(train_loader), [batch_time, data_time, losses, *meters.values()],
+                             prefix=f"Epoch [{epoch + 1}/{args.epoch}]: ")
+    model.train()   # BN uses the batch statistics and updates its running statistics; bn_eval(model): frozen ones
     student = nn.DataParallel(WithFeatures(model.module))   # shares the parameters of model
     end = time.time()
-    for idx in range(n_steps):
-        _, inputs_aug, targets, _ = next(batches)
+    for idx, (inputs, inputs_aug, targets, weights) in enumerate(train_loader):
         data_time.update(time.time() - end)
-        inputs_aug = inputs_aug.cuda(non_blocking=True)
-        _, feat_aug = student(inputs_aug)                     # z = f(A(x))
-        loss = fbmc(feat_aug, targets.view(-1).cuda(non_blocking=True))   # towards the centre of the label
-        assert not (np.isnan(loss.item()) or loss.item() > 1e6), f"Loss explosion: {loss.item()}"
-        losses.update(loss.item(), inputs_aug.size(0))
+        if args.objective == 'fbmc':   # teacher first: its activations are freed before the student graph is built
+            with torch.no_grad(), autocast():
+                _, feat_clean = teacher(inputs.cuda(non_blocking=True))   # z^c = f0(x), frozen teacher
+        with autocast():
+            outputs, feat_aug = student(inputs_aug.cuda(non_blocking=True))   # z^a = f(A(x)), float32 (WithFeatures)
+        outputs = outputs.float()                                         # the loss itself is not autocast
+        stats = {}
+        if args.objective == 'fbmc':
+            loss, stats = criterion(feat_aug, feat_clean)
+        else:                                                             # supervised controls, frozen head
+            targets, weights = targets.cuda(non_blocking=True), weights.cuda(non_blocking=True)
+            loss = criterion(outputs, targets) if args.objective == 'bmc' else \
+                ((outputs - targets).abs() * weights).mean()              # weights: 1, or 1/sqrt(n_y) (sqrt_inv)
+        assert np.isfinite(loss.item()) and abs(loss.item()) < 1e6, f"Loss explosion: {loss.item()}"
+        losses.update(loss.item(), inputs.size(0))
+        for k, v in stats.items():
+            meters[k].update(v, inputs.size(0))
 
         optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-        tau_meter.update(fbmc.tau)
+        if SCALER is not None:
+            SCALER.scale(loss).backward()
+            SCALER.step(optimizer)
+            SCALER.update()
+        else:
+            loss.backward()
+            optimizer.step()
 
         batch_time.update(time.time() - end)
         end = time.time()
         if idx % args.print_freq == 0:
             progress.display(idx)
-    return losses.avg
+    return losses.avg, {k: m.avg for k, m in meters.items()}
 
 
 def validate(val_loader, model, train_labels=None, prefix='Val'):
@@ -586,7 +543,9 @@ def validate(val_loader, model, train_labels=None, prefix='Val'):
         end = time.time()
         for idx, (inputs, targets, _) in enumerate(val_loader):
             inputs, targets = inputs.cuda(non_blocking=True), targets.cuda(non_blocking=True)
-            outputs = model(inputs)
+            with autocast():
+                outputs = model(inputs)
+            outputs = outputs.float()
 
             preds.extend(outputs.data.cpu().numpy())
             labels.extend(targets.data.cpu().numpy())
@@ -657,17 +616,17 @@ def print_test_comparison():
     after - pretrained -> printed and saved as test_metrics_compare.csv."""
     if not TEST_ROWS:
         return
-    names = {'before': 'pretrained', 'after': 'FBMC-center (best val step)'}
+    names = {'before': 'pretrained', 'after': 'adapted'}
     table = pd.DataFrame([{name: r[key] for key, name in COMPARE_COLS} for r in TEST_ROWS],
                          index=[names.get(r['stage'], r['stage']) for r in TEST_ROWS])
     stages = {r['stage']: name for r, name in zip(TEST_ROWS, table.index)}
     if 'after' in stages and 'before' in stages:
-        table.loc['diff: FBMC - pretrained'] = table.loc[stages['after']] - table.loc[stages['before']]
+        table.loc['diff: adapted - pretrained'] = table.loc[stages['after']] - table.loc[stages['before']]
     extra = ', '.join(f"{r['stage']}: " + ', '.join(f'{k} {r[k]:.5g}' if isinstance(r[k], float) else f'{k} {r[k]}'
-                                                     for k in ('step', 'stopped_at', 'fbmc_tau') if k in r)
-                      for r in TEST_ROWS if any(k in r for k in ('step', 'stopped_at', 'fbmc_tau')))
+                                                     for k in ('epoch', 'n_eff') if k in r)
+                      for r in TEST_ROWS if any(k in r for k in ('epoch', 'n_eff')))
     print('=' * 120)
-    print('Test results: pretrained vs FBMC (lower is better; diff < 0 = FBMC better)')
+    print('Test results: pretrained vs adapted (lower is better; diff < 0 = adapted better)')
     with pd.option_context('display.width', 200, 'display.max_columns', None):
         print(table.to_string(float_format=lambda v: f'{v:.3f}'))
     if extra:

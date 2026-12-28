@@ -17,7 +17,7 @@
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   AGE_RANGE="3 99" SMOOTHS=2 bash train_fbmc_density.sh '...'    # FDS buckets + smoothing
 #   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
-#   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised BN-only controls
+#   OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh '...'  # supervised controls, same trainable parameters
 #   EXTRA="--no_augmix" bash train_fbmc_density.sh '...'           # any further train_fbmc_density.py options
 #   DRY_RUN=1: only list the tasks; LOCAL=1: run here without sbatch; MAX_PARALLEL=4: at most 4 tasks at a time
 # Which runs to start, in which order: ../README_density.md
