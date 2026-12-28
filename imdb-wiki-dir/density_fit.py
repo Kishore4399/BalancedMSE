@@ -1,5 +1,5 @@
-"""Statistics of the pretrained training features (numpy only), computed once before training on the feature bank
-Z = {f0(x_n)} of the clean training images: bandwidth h and one prototype per age."""
+"""Statistics of the pretrained training features (numpy only), computed once per checkpoint from the features
+Z = {f0(x_n)} of the clean training images: one prototype per age, from which the bandwidth h follows."""
 import numpy as np
 
 
@@ -8,22 +8,38 @@ def bandwidth(z, tau):
     return float(tau * 2. * np.asarray(z, dtype=np.float64).var(0).sum())
 
 
+def prototype_bandwidth(p, tau):
+    """bandwidth() from the prototypes alone: total variance = within-age + between-age variance."""
+    w = p['counts'] / p['counts'].sum()
+    return float(tau * 2. * (p['within_var'].sum() + (w @ (p['means'] - w @ p['means']) ** 2).sum()))
+
+
 def fit_prototypes(z, ages, age_range=None):
     """One prototype per (integer) training age: 'means' mu_y [K, D], 'counts' n_y [K], 'ages' [K], and 'within_var'
     [D], the pooled within-age variance s^2 (not used by the loss, which drops it: s^2 << h / 2).
-    age_range (lo, hi): as in FDS, ages < lo count as lo and ages > hi as hi (None: every age is its own class)."""
-    z, ages = np.asarray(z, dtype=np.float64), np.round(np.asarray(ages)).astype(int)
-    if age_range:
-        ages = ages.clip(*age_range)
+    age_range: see merge_ages."""
+    z, ages = np.asarray(z), np.round(np.asarray(ages)).astype(int)
     u, inv = np.unique(ages, return_inverse=True)
     counts = np.bincount(inv)
-    mu = np.zeros((len(u), z.shape[1]))
-    np.add.at(mu, inv, z)
+    mu, var = np.zeros((len(u), z.shape[1])), np.zeros(z.shape[1])
+    for s in range(0, len(z), 8192):    # chunks: only a part is held in float64
+        np.add.at(mu, inv[s:s + 8192], z[s:s + 8192].astype(np.float64))
     mu /= counts[:, None]
-    var = np.zeros(z.shape[1])
     for s in range(0, len(z), 8192):
-        var += ((z[s:s + 8192] - mu[inv[s:s + 8192]]) ** 2).sum(0)
-    return {'means': mu, 'counts': counts, 'ages': u, 'within_var': var / len(z)}
+        var += ((z[s:s + 8192].astype(np.float64) - mu[inv[s:s + 8192]]) ** 2).sum(0)
+    p = {'means': mu, 'counts': counts, 'ages': u, 'within_var': var / len(z)}
+    return merge_ages(p, age_range) if age_range else p
+
+
+def merge_ages(p, age_range):
+    """age_range (lo, hi): as in FDS, ages < lo count as lo and ages > hi as hi. Exact, no features needed."""
+    u, inv = np.unique(p['ages'].clip(*age_range), return_inverse=True)
+    counts, mu = np.zeros(len(u), dtype=p['counts'].dtype), np.zeros((len(u), p['means'].shape[1]))
+    np.add.at(counts, inv, p['counts'])
+    np.add.at(mu, inv, p['counts'][:, None] * p['means'])
+    mu /= counts[:, None]
+    moved = p['counts'] @ (p['means'] - mu[inv]) ** 2 / counts.sum()   # between the merged ages -> now within
+    return {'means': mu, 'counts': counts, 'ages': u, 'within_var': p['within_var'] + moved}
 
 
 def smooth_prototypes(p, sigma, ks=5):

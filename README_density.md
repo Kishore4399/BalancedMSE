@@ -118,7 +118,7 @@ for s in 3 5; do EXTRA="--aug_severity $s" bash train_fbmc_density.sh "$L1" "$RA
 
 ## 说明
 
-- 特征库缓存在 checkpoint 旁边的 `feature_bank_<dataset>.pt`（float16；IMDB 每个约 0.8 GB）。换了训练 split 或 checkpoint 要删掉重算。
+- 每个 checkpoint 第一次跑时遍历一遍训练集，把 prototype 存到旁边的 `prototypes_<dataset>.npz`，之后直接读取；换了权重或训练 split 会自动重算。旧的 `feature_bank_<dataset>.pt` 会被自动利用，生成 npz 后可以删掉。
 - 每次运行的输出和 `train_augmix_2stage.py` 相同，`assert.ipynb` 可以直接读。
 - 日志里的 `cons`、`logp`、`n_eff` 分别是一致性项、密度项、有效 prototype 数。`logp` 不超过 log N（AgeDB 约 9.4）。
 - `n_runs = 5` 时配对 t 检验的功效有限，同时报告差值和胜场数。

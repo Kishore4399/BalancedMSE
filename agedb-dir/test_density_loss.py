@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from density_fit import bandwidth, fit_prototypes, smooth_prototypes
+from density_fit import bandwidth, fit_prototypes, merge_ages, prototype_bandwidth, smooth_prototypes
 from density_loss import DensityFBMCLoss
 from fbmc_loss import FeatureBMCLoss
 
@@ -72,3 +72,13 @@ def test_age_range():
     p = fit_prototypes(z, ages, (3, 99))
     assert p['ages'].tolist() == [3, 50, 99] and p['counts'].tolist() == [3, 2, 3]
     assert np.allclose(p['means'], [z[:3].mean(0), z[3:5].mean(0), z[5:].mean(0)])
+
+
+def test_prototypes_are_sufficient():
+    """Bandwidth and merged ages from the saved per-age statistics = from the features."""
+    rng = np.random.default_rng(3)
+    z, ages = rng.normal(size=(300, 4)) + 2, rng.integers(0, 130, 300)
+    p, m = fit_prototypes(z, ages), merge_ages(fit_prototypes(z, ages), (3, 99))
+    assert np.isclose(prototype_bandwidth(p, .7), bandwidth(z, .7)) and np.isclose(prototype_bandwidth(m, .7), bandwidth(z, .7))
+    ref = fit_prototypes(z, ages.clip(3, 99))
+    assert all(np.allclose(m[k], ref[k]) for k in ref)

@@ -9,12 +9,13 @@ trained, the head is frozen, BN layers are in training mode (their running stati
                        ablations: --density batch (minibatch features instead of prototypes), none (lambda = 0)
     --objective l1 | sqrt_inv | bmc:  same trainable parameters, inputs and selection, but a supervised loss on the
                        predictions of the frozen head (L1; L1 weighted by 1/sqrt(n_y); Balanced MSE BMC)
-The features of the clean training images are cached next to the checkpoint (feature_bank_<dataset>.pt).
+The prototypes are saved next to the checkpoint (prototypes_<dataset>.npz): only its first run passes over the train set.
 --epoch epochs, step lr decay (--schedule, --lr_gamma), no early stopping. --select val: the epoch with the best val
 bMAE; --select last: the last epoch, val labels unused.
 Outputs as train_augmix_2stage.py ({split}_before/after.csv, test_metrics_*.csv, augmix_check*).
 """
 import copy
+import hashlib
 import time
 import argparse
 import logging
@@ -32,7 +33,7 @@ from resnet import resnet50
 from datasets import AgeDB
 from utils import *
 from plot_bias import plot_bias, plot_augmix_check
-from density_fit import bandwidth, fit_prototypes, smooth_prototypes
+from density_fit import fit_prototypes, merge_ages, prototype_bandwidth, smooth_prototypes
 from density_loss import DENSITIES, DensityFBMCLoss
 from balanaced_mse import BMCLoss
 from augmix_ops import OP_SETS, augmix_array, crop_pad, hflip, to_array
@@ -332,6 +333,7 @@ def main():
 
     print(f'===> {args.epoch} epochs of {len(train_loader)} steps, lr {args.lr} * {args.lr_gamma} at epochs '
           f'{args.schedule}, val evaluation + model selection after every epoch, no early stopping')
+    torch.manual_seed(args.seed)   # same batches whether the prototypes were computed (uses random numbers) or loaded
     best_loss = 1e5
     for epoch in range(args.epoch):
         lr = args.lr * args.lr_gamma ** sum(epoch >= m for m in args.schedule)
@@ -375,7 +377,8 @@ def main():
             AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
         eval_loaders = {'val': val_loader, 'test': test_loader}
-        dump_feature_ages(train_eval_loader, eval_loaders, teacher, 'before')
+        p = load_or_fit_prototypes(teacher, df_train)   # = the centroids of the teacher: no pass over the train set
+        dump_feature_ages(None, eval_loaders, teacher, 'before', centroids=(p['ages'], p['means']))
         dump_feature_ages(train_eval_loader, eval_loaders, nn.DataParallel(WithFeatures(model.module)), 'after')
     except Exception as e:
         print(f"===> feature dump failed: {e}")
@@ -387,31 +390,63 @@ def main():
     print("Done")
 
 
-def load_or_fit_bank(teacher, df_train):
-    """Teacher features of all clean training images (eval transform), cached next to the checkpoint in float16."""
-    path = os.path.join(os.path.dirname(os.path.abspath(args.pretrained)), f'feature_bank_{args.dataset}.pt')
-    if not os.path.isfile(path):
-        print(f'===> Computing the feature bank -> {path}')
+PROTOTYPES = None   # of the pretrained model, set by load_or_fit_prototypes
+
+
+def load_or_fit_prototypes(teacher, df_train):
+    """Teacher statistics per training age (fit_prototypes without merging or smoothing, so that one file serves every
+    --age_range / --smooth_sigma / --fbmc_tau), saved next to the checkpoint in prototypes_<dataset>.npz. Loaded if the
+    file belongs to these weights and this training split; else computed from feature_bank_<dataset>.pt (written by
+    earlier versions of this script) or, without it, by one pass over the clean training images."""
+    global PROTOTYPES
+    if PROTOTYPES is not None:
+        return PROTOTYPES
+    folder = os.path.dirname(os.path.abspath(args.pretrained))
+    path = os.path.join(folder, f'prototypes_{args.dataset}.npz')
+    ages, counts = np.unique(np.round(df_train['age'].to_numpy()).astype(int), return_counts=True)
+    digest = hashlib.sha1()
+    for v in teacher.state_dict().values():
+        digest.update(v.cpu().numpy().tobytes())
+    digest = digest.hexdigest()
+    if os.path.isfile(path):
+        with np.load(path) as saved:
+            p = {k: saved[k] for k in saved.files}
+        if str(p.pop('weights')) == digest and np.array_equal(p['ages'], ages) and np.array_equal(p['counts'], counts):
+            print(f'===> Prototypes loaded: {path}')
+            PROTOTYPES = p
+            return p
+        print(f'===> {path} belongs to other weights or another training split: computed again')
+    bank_path, z = os.path.join(folder, f'feature_bank_{args.dataset}.pt'), None
+    if os.path.isfile(bank_path):
+        bank = torch.load(bank_path, map_location='cpu')
+        u, c = np.unique(np.round(bank['y'].numpy()).astype(int), return_counts=True)
+        if np.array_equal(u, ages) and np.array_equal(c, counts):
+            print(f'===> Prototypes from the saved features {bank_path} (no longer needed afterwards)')
+            z, y = bank['z'].numpy(), bank['y'].numpy()
+    if z is None:
+        print(f'===> Prototypes: one pass over {len(df_train)} training images')
         loader = DataLoader(AgeDB(data_dir=args.data_dir, df=df_train, img_size=args.img_size, split='val'),
                             batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-        z, y = extract_features(teacher, loader)
-        z, y = z.cpu(), y.cpu()
+        z, y = (a.cpu().numpy() for a in extract_features(teacher, loader))
         torch.cuda.empty_cache()
-        tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may compute it at once
-        torch.save({'z': z.half().cpu(), 'y': y.cpu()}, tmp)
-        os.replace(tmp, path)
-    bank = torch.load(path, map_location='cpu')
-    assert len(bank['z']) == len(df_train), f'{path} does not belong to this training split: delete it'
-    return bank['z'].float(), bank['y'].float()
+    p = fit_prototypes(z, y)
+    tmp = f'{path}.{os.getpid()}.tmp'   # atomic: parallel runs on the same checkpoint may write it at once
+    with open(tmp, 'wb') as f:
+        np.savez(f, weights=digest, **p)
+    os.replace(tmp, path)
+    print(f'===> Prototypes saved: {path}')
+    PROTOTYPES = p
+    return p
 
 
 def build_density_loss(teacher, df_train):
-    z, y = load_or_fit_bank(teacher, df_train)
-    h = bandwidth(z.numpy(), args.fbmc_tau)
-    print(f'===> Feature bank {tuple(z.shape)}, h = {args.fbmc_tau} * {h / args.fbmc_tau:.4g} = {h:.4g}')
+    p = load_or_fit_prototypes(teacher, df_train)
+    h = prototype_bandwidth(p, args.fbmc_tau)
+    print(f'===> h = {args.fbmc_tau} * {h / args.fbmc_tau:.4g} = {h:.4g}')
     if args.density != 'proto':
         return DensityFBMCLoss(args.density, h, args.fbmc_lambda).cuda()
-    p = fit_prototypes(z.numpy(), y.numpy(), args.age_range)
+    if args.age_range:
+        p = merge_ages(p, args.age_range)
     eps = 2. * p['within_var'] / h     # within-age variance / (h / 2): dropped by the loss, must be << 1
     print(f'===> {len(p["counts"])} age prototypes ({p["ages"].min()} - {p["ages"].max()}), n_y {p["counts"].min()} - {p["counts"].max()}; dropped within-age '
           f'variance / (h/2): median {np.median(eps):.2g}, max {eps.max():.2g}')
@@ -438,14 +473,17 @@ def extract_features(net, loader):
 
 
 @torch.no_grad()
-def dump_feature_ages(train_loader, eval_loaders, net, stage):
+def dump_feature_ages(train_loader, eval_loaders, net, stage, centroids=None):
     """Feature-space age of every val / test image, independent of the regression head: the age whose centroid of
     the (clean, eval-transform) train features is nearest (Euclidean). Every train age has one centroid, so the
     read-out itself is balanced; a model whose features of age y lie closest to the age-y centroid gets 0 error.
-    Saves {split}_feat_{stage}.csv (y_feat, y_true)."""
-    f_tr, y_tr = extract_features(net, train_loader)
-    ages = torch.unique(y_tr.round())
-    centroids = torch.stack([f_tr[y_tr.round() == a].mean(0) for a in ages])
+    centroids: (ages, features) if already known. Saves {split}_feat_{stage}.csv (y_feat, y_true)."""
+    if centroids is None:
+        f_tr, y_tr = extract_features(net, train_loader)
+        ages = torch.unique(y_tr.round())
+        centroids = torch.stack([f_tr[y_tr.round() == a].mean(0) for a in ages])
+    else:
+        ages, centroids = (torch.tensor(a, dtype=torch.float32).cuda() for a in centroids)
     for split, loader in eval_loaders.items():
         f, y = extract_features(net, loader)
         y_feat = ages[torch.cdist(f, centroids).argmin(1)]
