@@ -71,7 +71,7 @@ parser.add_argument('--age_range', type=int, nargs=2, default=None, metavar=('LO
 parser.add_argument('--smooth_sigma', type=float, default=0.,
                     help='--density proto: LDS / FDS smoothing of n_y / mu_y over 5 neighbouring ages with a Gaussian '
                          'kernel of this sigma (0: off)')
-parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
+parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone', 'all'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
 parser.add_argument('--epoch', type=int, default=90, help='number of epochs')
 parser.add_argument('--schedule', type=int, nargs='*', default=[60, 80], help='multiply the lr by --lr_gamma here')
@@ -319,9 +319,11 @@ def main():
     if args.adapt == 'bn':
         params = [p for m in model.module.modules() if isinstance(m, nn.BatchNorm2d) for p in m.parameters()]
     else:
-        params = [p for n, p in model.module.named_parameters() if not n.startswith('linear.')]
+        params = [p for n, p in model.module.named_parameters()
+                  if args.adapt == 'all' or not n.startswith('linear.')]   # all: the head is trained too
     for p in params:
         p.requires_grad = True
+    assert args.adapt != 'all' or args.objective != 'fbmc', '--adapt all (head trained) is for the supervised controls'
     print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params), objective {args.objective}')
     criterion = build_density_loss(teacher, df_train) if args.objective == 'fbmc' else \
         BMCLoss(10.) if args.objective == 'bmc' else None
