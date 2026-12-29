@@ -83,6 +83,8 @@ python diagnose_shrinkage.py --pretrained "$CKPT_ROOT/$L1/ckpt.best.pth.tar" "$C
 DENSITIES="proto none batch" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 # 3b AugMix 是否必要
 EXTRA="--no_augmix" bash train_fbmc_density.sh "$L1" "$RANKSIM"
+# 3b' 提升是否只是因为增强比预训练（裁剪 + 翻转）更丰富：换成普通增强，不用 AugMix（λ=0 和选定的 λ 各跑一次）
+for m in chain randaugment trivialaugment colorjitter; do EXTRA="--aug_mode $m" bash train_fbmc_density.sh "$L1" "$RANKSIM"; done
 # 3c 增益是否只来自"训练 backbone + AugMix"：同样的参数和输入，换成有监督 loss
 OBJECTIVES="l1 sqrt_inv bmc" bash train_fbmc_density.sh "$L1" "$RANKSIM"
 ```

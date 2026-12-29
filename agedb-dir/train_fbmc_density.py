@@ -59,6 +59,14 @@ parser.add_argument('--aug_depth', type=int, default=3, help='AugMix: operations
 parser.add_argument('--aug_alpha', type=float, default=2., help='AugMix: Dirichlet / Beta parameter')
 parser.add_argument('--aug_severity', type=int, default=1, help='AugMix: operation severity')
 parser.add_argument('--no_augmix', action='store_true', default=False, help='A(x) = x (ablation)')
+parser.add_argument('--aug_mode', type=str, default='augmix',
+                    choices=['augmix', 'chain', 'randaugment', 'trivialaugment', 'colorjitter'],
+                    help='extra augmentation A of the student: augmix (default); chain: the same --aug_ops chain '
+                         'without mixing it with x; randaugment / trivialaugment / colorjitter: torchvision augmentations '
+                         'instead of AugMix (ablation: is it only more augmentation than the pretraining crop + flip?)')
+parser.add_argument('--aug_magnitude', type=int, default=9, help='randaugment: magnitude (2 ops per image)')
+parser.add_argument('--aug_jitter', type=float, default=0.4,
+                    help='colorjitter: brightness / contrast / saturation strength (hue: a quarter of it)')
 # adaptation
 parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l1', 'sqrt_inv', 'bmc'],
                     help='fbmc, or a supervised control on the predictions of the frozen head')
@@ -113,10 +121,20 @@ if args.density == 'none':
 torch.manual_seed(args.seed)
 if args.store_root is None:   # experiment folder goes next to the pretrained ckpt
     args.store_root = os.path.dirname(os.path.abspath(args.pretrained))
+
+
+def aug_tag():
+    """Part of the run name that describes the extra augmentation A of the student."""
+    return {'augmix': f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}',
+            'chain': f'_chain-{args.aug_ops}-d{args.aug_depth}-s{args.aug_severity}',
+            'randaugment': f'_randaug-n2-m{args.aug_magnitude}',
+            'trivialaugment': '_trivialaug',
+            'colorjitter': f'_jitter{args.aug_jitter:g}'}[args.aug_mode]
+
+
 args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if args.store_name else '')
                    + ('_balanced_metric' if args.balanced_metric else '')
-                   + (f'_augmix-{args.aug_ops}-w{args.aug_width}-d{args.aug_depth}-a{args.aug_alpha}-s{args.aug_severity}'
-                      if USE_AUGMIX else '_noaugmix')
+                   + (aug_tag() if USE_AUGMIX else '_noaugmix')
                    + f'_{args.adapt}-ep{args.epoch}' + ''.join(f'-{m}' for m in args.schedule) + f'-g{args.lr_gamma:g}'
                    + ('' if args.select == 'val' else '-last')
                    + (f'_{args.density}' + (f'-r{args.age_range[0]}-{args.age_range[1]}' if args.age_range else '')
@@ -142,14 +160,33 @@ print(f"Store name: {args.store_name}")
 tb_logger = Logger(logdir=os.path.join(args.store_root, args.store_name), flush_secs=2)
 
 
+OPS = OP_SETS[args.aug_ops]
+TV_AUG = {'randaugment': lambda: transforms.RandAugment(num_ops=2, magnitude=args.aug_magnitude),
+          'trivialaugment': lambda: transforms.TrivialAugmentWide(),
+          'colorjitter': lambda: transforms.ColorJitter(args.aug_jitter, args.aug_jitter, args.aug_jitter,
+                                                        args.aug_jitter / 4)}.get(args.aug_mode, lambda: None)()
+
+
+def augment(img, rng):
+    """Extra augmentation A of the student (--aug_mode): PIL image -> float32 HWC in [0, 1]."""
+    if args.aug_mode == 'augmix':
+        return augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, OPS, rng)
+    if args.aug_mode == 'chain':                 # the AugMix chain alone: no mixing with x
+        for _ in range(args.aug_depth):
+            img = OPS[rng.integers(len(OPS))](img, args.aug_severity, rng)
+        return np.asarray(img, dtype=np.float32) / 255.
+    with torch.random.fork_rng(devices=[]):      # torchvision draws from torch's generator: seed it from rng
+        torch.manual_seed(int(rng.integers(2 ** 31 - 1)))
+        return np.asarray(TV_AUG(img), dtype=np.float32) / 255.
+
+
 class AgeDBAugMix(AgeDB):
     """Train image -> (x, A(x), label, weight): x with the source augmentation (as AgeDB split='train'), A(x) the
-    AugMix of the same x; both normalised as AgeDB ([.5] * 3). Without AugMix (USE_AUGMIX False): A(x) = x."""
+    extra augmentation of the same x (--aug_mode, AugMix by default); both normalised as AgeDB ([.5] * 3). Without AugMix (USE_AUGMIX False): A(x) = x."""
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.resize = transforms.Resize((self.img_size, self.img_size))
-        self.ops = OP_SETS[args.aug_ops]
 
     def __getitem__(self, index):
         index = index % len(self.df)
@@ -161,8 +198,7 @@ class AgeDBAugMix(AgeDB):
             img = hflip(img, 0, rng)
         x = torch.from_numpy(to_array(img))
         if USE_AUGMIX:
-            aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
-            aug = torch.from_numpy(((aug - 0.5) / 0.5).transpose(2, 0, 1).copy())
+            aug = torch.from_numpy(((augment(img, rng) - 0.5) / 0.5).transpose(2, 0, 1).copy())
         else:   # no AugMix: the student gets the source-augmented x itself
             aug = x
         label = np.asarray([row['age']]).astype('float32')
@@ -179,7 +215,6 @@ class AgeDBAugMixEval(AgeDB):
     def __init__(self, *a, train_geometry=False, **kw):
         super().__init__(*a, **kw)
         self.resize = transforms.Resize((self.img_size, self.img_size))
-        self.ops = OP_SETS[args.aug_ops]
         self.train_geometry = train_geometry
 
     def __getitem__(self, index):
@@ -191,15 +226,19 @@ class AgeDBAugMixEval(AgeDB):
             img = crop_pad(img, 0, rng)
             if rng.random() < 0.5:
                 img = hflip(img, 0, rng)
-        aug = augmix_array(img, args.aug_width, args.aug_depth, args.aug_alpha, args.aug_severity, self.ops, rng)
-        aug = ((aug - 0.5) / 0.5).transpose(2, 0, 1).copy()
+        aug = ((augment(img, rng) - 0.5) / 0.5).transpose(2, 0, 1).copy()
         label = np.asarray([row['age']]).astype('float32')
         return torch.from_numpy(aug), label, np.asarray([np.float32(1.)])
 
 
 def augmix_setting():
-    return (f"AugMix setting: ops={args.aug_ops} ({', '.join(op.__name__ for op in OP_SETS[args.aug_ops])}), "
-            f"width={args.aug_width}, depth={args.aug_depth}, alpha={args.aug_alpha}, severity={args.aug_severity}")
+    if args.aug_mode == 'augmix':
+        return (f"AugMix setting: ops={args.aug_ops} ({', '.join(op.__name__ for op in OPS)}), "
+                f"width={args.aug_width}, depth={args.aug_depth}, alpha={args.aug_alpha}, severity={args.aug_severity}")
+    if args.aug_mode == 'chain':
+        return (f"Augmentation: chain without mixing, ops={args.aug_ops} ({', '.join(op.__name__ for op in OPS)}), "
+                f"depth={args.aug_depth}, severity={args.aug_severity}")
+    return f"Augmentation: {TV_AUG} (instead of AugMix)"
 
 
 @torch.no_grad()
