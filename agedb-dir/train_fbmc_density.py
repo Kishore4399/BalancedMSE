@@ -63,6 +63,9 @@ parser.add_argument('--no_augmix', action='store_true', default=False, help='A(x
 parser.add_argument('--objective', type=str, default='fbmc', choices=['fbmc', 'l1', 'sqrt_inv', 'bmc'],
                     help='fbmc, or a supervised control on the predictions of the frozen head')
 parser.add_argument('--density', type=str, default='proto', choices=DENSITIES, help='density of the FBMC loss')
+parser.add_argument('--reg_weight', type=float, default=0.,
+                    help='fbmc: + reg_weight * L1(prediction of the student, label), a third loss term (0: off); '
+                         'use it with --adapt all to train the head too')
 parser.add_argument('--fbmc_lambda', type=float, default=0.1,
                     help='weight of the density term; < 1, otherwise the features drift without bound')
 parser.add_argument('--age_range', type=int, nargs=2, default=None, metavar=('LO', 'HI'),
@@ -71,7 +74,7 @@ parser.add_argument('--age_range', type=int, nargs=2, default=None, metavar=('LO
 parser.add_argument('--smooth_sigma', type=float, default=0.,
                     help='--density proto: LDS / FDS smoothing of n_y / mu_y over 5 neighbouring ages with a Gaussian '
                          'kernel of this sigma (0: off)')
-parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone'],
+parser.add_argument('--adapt', type=str, default='bn', choices=['bn', 'backbone', 'all'],
                     help='adapt BN gamma / beta (bn) or every backbone parameter (backbone); the head is never trained')
 parser.add_argument('--epoch', type=int, default=90, help='number of epochs')
 parser.add_argument('--schedule', type=int, nargs='*', default=[60, 80], help='multiply the lr by --lr_gamma here')
@@ -121,7 +124,8 @@ args.store_name = (f"{args.dataset}_{args.model}" + (f'_{args.store_name}' if ar
                    + ('' if args.select == 'val' else '-last')
                    + (f'_{args.density}' + (f'-r{args.age_range[0]}-{args.age_range[1]}' if args.age_range else '')
                       + (f'-sm{args.smooth_sigma:g}' if args.smooth_sigma else '')
-                      + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}' if args.objective == 'fbmc'
+                      + f'-lam{args.fbmc_lambda:g}-t{args.fbmc_tau:g}'
+                      + (f'-reg{args.reg_weight:g}' if args.reg_weight else '') if args.objective == 'fbmc'
                       else f'_sup-{args.objective}') + f'_seed{args.seed}'
                    + f'_{args.optimizer}_{args.loss}_{args.lr}_{args.batch_size}')
 
@@ -319,7 +323,8 @@ def main():
     if args.adapt == 'bn':
         params = [p for m in model.module.modules() if isinstance(m, nn.BatchNorm2d) for p in m.parameters()]
     else:
-        params = [p for n, p in model.module.named_parameters() if not n.startswith('linear.')]
+        params = [p for n, p in model.module.named_parameters()
+                  if args.adapt == 'all' or not n.startswith('linear.')]   # all: the head is trained too
     for p in params:
         p.requires_grad = True
     print(f'===> Adapt [{args.adapt}] ({sum(p.numel() for p in params)} params), objective {args.objective}')
@@ -513,11 +518,13 @@ def bn_eval(model):
 
 
 def train_adapt(train_loader, model, teacher, optimizer, epoch, criterion):
-    """One epoch; returns the mean loss and the mean of the loss statistics (cons, logp, n_eff; fbmc only)."""
+    """One epoch; returns the mean loss and the mean of the loss statistics (cons, logp, n_eff, l1 with --reg_weight;
+    fbmc only)."""
     batch_time = AverageMeter('Time', ':6.2f')
     data_time = AverageMeter('Data', ':6.4f')
     losses = AverageMeter('Loss', ':.4f')
-    meters = {k: AverageMeter(k, ':.4g') for k in (('cons', 'logp', 'n_eff') if args.objective == 'fbmc' else ())}
+    keys = (('cons', 'logp', 'n_eff') + (('l1',) if args.reg_weight else ())) if args.objective == 'fbmc' else ()
+    meters = {k: AverageMeter(k, ':.4g') for k in keys}
     progress = ProgressMeter(len(train_loader), [batch_time, data_time, losses, *meters.values()],
                              prefix=f"Epoch [{epoch + 1}/{args.epoch}]: ")
     model.train()   # BN uses the batch statistics and updates its running statistics; bn_eval(model): frozen ones
@@ -532,6 +539,10 @@ def train_adapt(train_loader, model, teacher, optimizer, epoch, criterion):
         stats = {}
         if args.objective == 'fbmc':
             loss, stats = criterion(feat_aug, feat_clean)
+            if args.reg_weight:                                           # third term: L1 on the labels
+                l1 = (outputs - targets.cuda(non_blocking=True)).abs().mean()
+                loss = loss + args.reg_weight * l1
+                stats['l1'] = l1.item()
         else:                                                             # supervised controls, frozen head
             targets, weights = targets.cuda(non_blocking=True), weights.cuda(non_blocking=True)
             loss = criterion(outputs, targets) if args.objective == 'bmc' else \
