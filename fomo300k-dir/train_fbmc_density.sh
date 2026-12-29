@@ -11,7 +11,7 @@
 #SBATCH --error=./log/error/%x_%A_%a.log
 
 # train_fbmc_density.py on pretrained checkpoints, one Slurm array task per (checkpoint, objective, density, lambda, tau, smoothing, lr gamma).
-#   LAMBDAS=0.2 SMOOTHS=2 bash train_fbmc_density.sh 'fomo300k_resnet18_3d_adam_l1_0.00025_64_2026*' 'fomo300k_resnet18_3d_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
+#   LOCAL=1 LAMBDAS=0.2 SMOOTHS=2 bash train_fbmc_density.sh 'fomo300k_resnet18_3d_adam_l1_0.00025_64_2026*' 'fomo300k_resnet18_3d_sqrt_inv_reg100.0_il2.0_adam_l1_0.00025_64_2026*'      # glob(s) of run folders under CKPT_ROOT, quoted
 #   LAMBDAS="0.05 0.1 0.2" bash train_fbmc_density.sh '...'       # one task per lambda (keep it < 1)
 #   SMOOTHS="0 2" bash train_fbmc_density.sh '...'                 # without / with LDS + FDS smoothing of n_y, mu_y
 #   DENSITIES="none batch" bash train_fbmc_density.sh '...'        # ablations of the density term
